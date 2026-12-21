@@ -1,0 +1,29 @@
+{
+  "name": "dsh-serve",
+  "private": true,
+  "type": "module",
+  "description": "DSH Serve：把 DeepSeek Harness（dsh）由个人工作台改造成可服务多用户的 agent 平台的通用插件、部署和测试",
+  "engines": {
+    "node": ">=24"
+  },
+  "dshServe": {
+    "dshVersion": "0.3.0-rc.1",
+    "namePrefix": "@dsh-serve/dsh-plugin-",
+    "entry": null,
+    "installOrder": [
+      "session-postgres",
+      "attachment-oss",
+      "client-api",
+      "component-debug",
+      "proxy-auth",
+      "ops-log"
+    ]
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "smoke:install": "bash scripts/smoke-install.sh"
+  },
+  "devDependencies": {
+    "semver": "^7.7.2"
+  }
+}

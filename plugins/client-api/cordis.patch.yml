@@ -1,0 +1,10 @@
+# @dsh-serve/dsh-plugin-client-api 的组合包补丁：dsh plugin add 安装后，dsh 把这一层叠到 profile 上。
+#
+# 接入层：在 profile 顶层注册 HTTP 路由（{routePrefix}/*），不声明 agent；新会话挂 agentPreset（默认留空，由业务方配成自己的入口 preset）。
+# 这里只放各部署都一样的默认值；接口 key 只写凭据名（DSH_SERVE_CLIENT_API_KEY），值放 dsh 凭据或环境变量。
+# 要求 profile 里有 @deepseek-ai/dsh-host-webserver（web profile 自带）；没有 webServer 服务时本插件一直等待、不生效。
+- insert:
+    - id: dsh-serve-client-api
+      name: '@dsh-serve/dsh-plugin-client-api'
+      config:
+        dataDir: !!js dshHomePath('client-api')

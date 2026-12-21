@@ -1,0 +1,5 @@
+# @dsh-serve/dsh-plugin-component-debug 的组合包补丁：dsh plugin add 安装后叠到 profile 上。
+# 联调工具，只在要看组件事件的实例上装；不声明 agent、不注册工具，模型看不到它。
+- insert:
+    - id: dsh-serve-component-debug
+      name: '@dsh-serve/dsh-plugin-component-debug'

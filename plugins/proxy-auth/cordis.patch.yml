@@ -1,0 +1,7 @@
+# @dsh-serve/dsh-plugin-proxy-auth 的组合包补丁：装进 web profile 后叠加。key 只写环境变量名，值由 K8S Secret 注入。
+- insert:
+    - id: dsh-serve-proxy-auth
+      name: '@dsh-serve/dsh-plugin-proxy-auth'
+      config:
+        keyEnv: DSH_SERVE_PROXY_KEY
+        header: x-dsh-serve-proxy-auth

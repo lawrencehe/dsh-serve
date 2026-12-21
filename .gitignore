@@ -1,0 +1,11 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+local.json
+.env
+.env.*
+*.tgz
+.DS_Store
+.idea/
+.npm-cache-tmp/

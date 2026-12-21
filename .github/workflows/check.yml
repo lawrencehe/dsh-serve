@@ -1,0 +1,35 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # session-postgres 的测试库；口令只在 CI 里用
+    services:
+      postgres:
+        image: postgres:18
+        env: {POSTGRES_PASSWORD: ci}
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      DSH_SERVE_TEST_PG_URL: postgres://postgres:ci@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 安装依赖
+        run: npm ci
+      - name: 统一检查
+        run: node scripts/check.mjs
+      - name: 安装冒烟
+        run: |
+          npm install -g pnpm@11.25.0 "@deepseek-ai/dsh@$(node -p "require('./package.json').dshServe.dshVersion")"
+          pnpm --version
+          bash scripts/smoke-install.sh
+      - name: 会话存 PG 端到端
+        run: DSH_BIN=$(command -v dsh) node plugins/session-postgres/scripts/e2e.mjs

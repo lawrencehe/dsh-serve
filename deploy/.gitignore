@@ -1,0 +1,6 @@
+# 填好的环境文件、密钥、渲染结果、账号表都不进仓库
+/env
+/secrets.env
+/out/
+/users.csv
+*.pem

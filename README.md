@@ -1,0 +1,28 @@
+# DSH Serve
+
+把 DeepSeek Harness（dsh）由「装在自己电脑上的个人工作台」改造成**可以服务多用户的 agent 平台**的通用部分：接入层、存储外置、登录、日志、部署和测试。不含任何具体业务；业务方只需要写自己的入口 preset 插件和业务插件。
+
+基于 DeepSeek Harness 构建，不改 dsh 源码，全部用插件和部署配置实现。
+
+**完整说明只有一份：[docs/DSH-Serve.md](docs/DSH-Serve.md)**（架构、每一部分的设计、从零搭建步骤、约束、容量、坑）。把这份文档交给新项目就能照着搭。
+
+| 目录 | 内容 |
+| --- | --- |
+| `plugins/client-api` | 接入层：对话、会话、消息、上传、组件事件接口，按用户隔离 |
+| `plugins/session-postgres` | 会话存 PostgreSQL，替换 dsh 自带的文件后端 |
+| `plugins/attachment-oss` | 附件存对象存储，本地只做缓存 |
+| `plugins/component-debug` | 联调工具：在 dsh 网页端显示组件事件 |
+| `plugins/proxy-auth` | 让 dsh 信任前置的账号密码登录代理 |
+| `plugins/ops-log` | 运维日志落盘 |
+| `deploy/` | 镜像、K8S 清单模板、NAS、登录代理、插件版本脚本 |
+| `tests/` | 部署自测、压测、NAS 测试、平台回归 |
+| `scripts/` | 仓库统一检查、安装冒烟（业务插件仓库可直接复用） |
+
+```bash
+npm ci && node scripts/check.mjs        # 规范 + 各插件的类型检查、测试、构建
+DSH_BIN=$(command -v dsh) bash scripts/smoke-install.sh   # 用目标版本的 dsh 实际装一遍
+```
+
+目标 dsh 版本和安装顺序在 `package.json` 的 `dshServe` 字段。仓库必须是 SHA-1 格式（pnpm 只认 40 位提交号）。
+
+多个项目共用：`main` 是公共基线；项目特有的改动放 `project/<项目名>` 分支，定期合入 `main` 的更新，能通用的改动提回 `main`。各项目按 40 位提交号安装，互不影响。

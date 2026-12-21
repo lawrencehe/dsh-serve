@@ -1,0 +1,18 @@
+# @dsh-serve/dsh-plugin-attachment-oss 的组合包补丁：dsh plugin add 安装后，dsh 把这一层叠到 profile 上。
+#
+# 开关是环境变量 DSH_SERVE_ATTACHMENT_OSS_BUCKET：
+#   设了   → 关掉自带的 attachment-local，附件以 OSS 为准；
+#   没设   → 本插件不加载，附件照旧只存 $DSH_HOME/attachments。
+# 密钥放环境变量 DSH_SERVE_ATTACHMENT_OSS_ACCESS_KEY_ID / _ACCESS_KEY_SECRET，不写进任何配置文件。
+- id: attachment-local
+  disabled: !!js Boolean(process.env.DSH_SERVE_ATTACHMENT_OSS_BUCKET)
+- insert:
+    - id: dsh-serve-attachment-oss
+      name: '@dsh-serve/dsh-plugin-attachment-oss'
+      disabled: !!js '!process.env.DSH_SERVE_ATTACHMENT_OSS_BUCKET'
+      config:
+        bucket: !!js process.env.DSH_SERVE_ATTACHMENT_OSS_BUCKET || ''
+        region: !!js process.env.DSH_SERVE_ATTACHMENT_OSS_REGION || ''
+        endpoint: !!js process.env.DSH_SERVE_ATTACHMENT_OSS_ENDPOINT || ''
+        publicEndpoint: !!js process.env.DSH_SERVE_ATTACHMENT_OSS_PUBLIC_ENDPOINT || ''
+        importLocal: !!js process.env.DSH_SERVE_ATTACHMENT_OSS_IMPORT === '1'

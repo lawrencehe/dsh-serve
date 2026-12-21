@@ -1,0 +1,55 @@
+{
+  "plans": [
+    [
+      [
+        "my_tool_calculate",
+        {
+          "mode": "recommend",
+          "value": "30"
+        }
+      ]
+    ],
+    [
+      [
+        "my_tool_set_context",
+        {
+          "model": "X-1"
+        }
+      ],
+      [
+        "my_tool_calculate",
+        {
+          "mode": "recommend",
+          "value": "30"
+        }
+      ]
+    ],
+    [
+      [
+        "my_tool_set_context",
+        {
+          "model": "X-1"
+        }
+      ],
+      [
+        "my_tool_read_doc",
+        {
+          "topic": "intro"
+        }
+      ],
+      [
+        "my_tool_calculate",
+        {
+          "mode": "check",
+          "value": "12"
+        }
+      ]
+    ]
+  ],
+  "noToolReplies": [
+    [
+      "分类器",
+      "{\"kind\":\"business\",\"language\":\"zh\"}"
+    ]
+  ]
+}

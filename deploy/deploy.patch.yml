@@ -1,0 +1,43 @@
+# 部署方补丁：经 ConfigMap <Deployment 名>-patch 挂到 /etc/dsh/deploy.patch.yml，入口脚本用 --patch 叠加在 profile 之后。
+# 网页端「设置 → 模型」写的是数据目录里的 $DSH_HOME/profiles/web/cordis.patch.yml，和这里并列、互不覆盖。
+# 写在这里的配置优先级高于网页设置，网页端改不了（保存时报 overridden by a home patch or command-line overlay），
+# 所以这里只放要锁定的。**模型提供商不要放这里**：放了之后网页上连「输入类型 → 图片」都勾不了；提供商在网页上加，或直接写进
+# 数据目录的那个文件（示例见 README「模型」）。
+# 改完先验证：kubectl exec 进 Pod 跑 dsh --profile web --patch <文件> --dump-config，确认无报错再上线。
+
+# 【示例，按自己的模型改完再去掉注释】锁定新会话的默认模型。
+# 为什么要锁：dsh 自带的默认模型是 DeepSeek 官方接口，没有它的 key 就不可用；而且不锁的话，任何人在会话里切换模型都会改掉
+# 所有人的默认值。锁住以后日志里会出现 the default was not saved … agent-default-model，那是这个锁在起作用，不影响本会话切换。
+# provider 是模型提供商配置里的名字，model 是它下面的模型 id。
+# - id: agent-default-model
+#   config:
+#     provider: <提供商名，如 my-provider>
+#     model: <模型 id>
+
+# 关掉会往 dsh 上游发数据的插件：
+#   session-telemetry-otel             用户点反馈时把会话发到上游的遥测收集端
+#   session-log-deepseek / deepseek-llm-api-extensions / plugin-package-inventory-deepseek
+#                                      只附在 DeepSeek 官方接口请求上，用别的提供商时本不经过，显式关掉兜底
+- id: session-telemetry-otel
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: deepseek-llm-api-extensions
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+
+# 插件管理器装 Git 插件前先 git ls-remote 测连通，默认只等 5 秒；集群到 Git 主机的网络时快时慢时，
+# 5 秒会间歇性报 connection to … timed out、安装失败。两个超时都放到 60 秒：
+# githubConnectionTimeoutMs 管 github.com，gitTransportTimeoutMs 管其他自建 Git 主机。
+- id: plugin-manager
+  config:
+    githubConnectionTimeoutMs: 60000
+    gitTransportTimeoutMs: 60000
+
+# dsh 自己的浏览器登录 Cookie 有效期（默认 30 天）。dsh 的启动 token 每次启动都换、不能固定，
+# 用启动 token 登录时稳定登录只能靠这个 Cookie。只对新签发的 Cookie 生效。
+# 前面有账号密码登录代理时，日常登录看的是代理的 Cookie（DSH_SERVE_WEB_AUTH_SESSION_DAYS），这一项只影响应急的 token 登录。
+- id: authentication-token
+  config:
+    cookieMaxAgeDays: 365

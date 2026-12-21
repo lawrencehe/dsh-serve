@@ -1,0 +1,19 @@
+# @dsh-serve/dsh-plugin-session-postgres 的组合包补丁：dsh plugin add 安装后，dsh 把这一层叠到 profile 上。
+#
+# 开关是环境变量 DSH_SERVE_SESSION_PG_HOST：
+#   设了   → 关掉自带的 JSONL 会话后端，改用 PG；
+#   没设   → 本插件不加载，会话照旧存 $DSH_HOME/sessions（装了插件也不影响现状）。
+# 口令放环境变量 DSH_SERVE_SESSION_PG_PASSWORD，不写进任何配置文件。
+# DSH_SERVE_SESSION_PG_IMPORT=1 时，启动时把 $DSH_HOME/sessions 里 PG 还没有的会话搬进来（只读旧文件，可重复跑）。
+- id: session-persistence-jsonl
+  disabled: !!js Boolean(process.env.DSH_SERVE_SESSION_PG_HOST)
+- insert:
+    - id: dsh-serve-session-postgres
+      name: '@dsh-serve/dsh-plugin-session-postgres'
+      disabled: !!js '!process.env.DSH_SERVE_SESSION_PG_HOST'
+      config:
+        host: !!js process.env.DSH_SERVE_SESSION_PG_HOST || ''
+        port: !!js Number(process.env.DSH_SERVE_SESSION_PG_PORT || 5432)
+        database: !!js process.env.DSH_SERVE_SESSION_PG_DATABASE || 'dsh_serve'
+        user: !!js process.env.DSH_SERVE_SESSION_PG_USER || ''
+        importJsonlRoot: !!js "process.env.DSH_SERVE_SESSION_PG_IMPORT === '1' ? dshHomePath('sessions') : undefined"
