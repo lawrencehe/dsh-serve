@@ -1,0 +1,8 @@
+# @dsh-serve/dsh-plugin-ops-log 的组合包补丁：装进 web profile 后叠加。说明见本目录 README.md
+- insert:
+    - id: dsh-serve-ops-log
+      name: '@dsh-serve/dsh-plugin-ops-log'
+      config:
+        dir: /data/dsh/logs
+        retentionDays: 60
+        presetIntervalMs: 60000

@@ -1,0 +1,569 @@
+/**
+ * @dsh-serve/dsh-plugin-client-api：客户端接入层，在 dsh 进程里提供对话、会话、消息接口（报文格式沿用 Dify Service API）。
+ * 0.4.0 及以前名为 dify-compat，0.4.1 起改名，行为不变。
+ *
+ * Java 网关的 /proxy/** 是字节级透传：去掉前缀后拼到 DIFY_BASE_URL，并注入 Authorization、user、inputs。
+ * 把 DIFY_BASE_URL 指到装了本插件的 dsh，网关和前端不改代码就能接 dsh。
+ *
+ *   POST   {prefix}/chat-messages               streaming / blocking；conversation_id 即 dsh 会话 id
+ *   POST   {prefix}/chat-messages/:task_id/stop
+ *   POST   {prefix}/files/upload                multipart，不限类型和大小；用户只认网关带的 X-User-Id 头
+ *   GET    {prefix}/conversations               按 user 过滤
+ *   DELETE {prefix}/conversations/:id
+ *   POST   {prefix}/conversations/:id/name
+ *   GET    {prefix}/messages
+ *   POST   {prefix}/messages/:id/feedbacks
+ *   GET    {prefix}/parameters、{prefix}/info
+ *
+ * 回答里的 `<COMPONENT>{scene,type,data}</COMPONENT>` 组件改成事件：streaming 是独立 SSE 事件（事件名 = type），
+ * blocking 返回和历史消息里 answer 只含正文、另带按顺序的 events。
+ * 组件有两个来源，规则和下发格式相同：业务插件 ctx.emit('dsh-serve/component', …) 直接发（推荐）；
+ * 还没迁移的插件在正文里拼 <COMPONENT>，由这里兜底转换。
+ * legacyComponentChannels 里的渠道（默认空）保持旧格式：组件以原文留在正文里，用于客户端来不及适配时临时回退。
+ *
+ * 新会话挂配置里的 agentPreset（业务入口插件声明的那个 agent；默认留空、不挂），所以网关进来的请求
+ * 用的是和网页端选同一个 agent 时相同的一套能力。每个用户一个工作目录 {cwd}/users/{userKey}，并登记成 dsh 工作区，
+ * 在工作台左侧按用户分组；它只管归类，能不能看某个会话始终以会话记录里的 user 为准。路由用 auth: 'anonymous' 绕开 dsh 自己的登录，由本插件校验 Bearer key。
+ */
+import { timingSafeEqual, randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { installModelSelection } from '@deepseek-ai/dsh-agent';
+import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import z from '@deepseek-ai/schemastery';
+import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componentText, contextBlock, conversationItem, conversationName, emittedComponent, errorBody, messageItem, partsToEvents, refs, SSE_PING, sseFrame, usageMetadata, } from "./protocol.js";
+import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem } from "./files.js";
+import { PgConversationStore, pgFromEnv } from "./pg-store.js";
+import { ConversationStore, userKey } from "./store.js";
+export * from "./protocol.js";
+export { ConversationStore, userKey } from "./store.js";
+export const name = 'dsh-serve-client-api';
+/** agentPresets、credentials、sessions、workspaceRegistry 都是可选的：没有就退回（不挂 preset / 读环境变量 / 不显式 flush / 不登记工作区） */
+export const inject = ['webServer', 'agents', 'agentDefaultModel'];
+export const DEFAULT_CONTEXT_KEYS = ['scene', 'channel', 'user_id', 'role_id', 'reference_time', 'language'];
+export const Config = z.object({
+    apiKeyEnv: z.string().role('credential-ref').default('DSH_SERVE_CLIENT_API_KEY')
+        .description('接口 key 的凭据名：网关的 DIFY_API_KEY 要等于它的值。没配时所有请求返回 401'),
+    routePrefix: z.string().default('/v1').description('路由前缀，对应 Dify 的 /v1'),
+    dataDir: z.string().description('会话索引存放目录，默认 $DSH_HOME/client-api'),
+    cwd: z.string().description('工作目录的根，默认进程当前目录；每个用户的会话建在 {cwd}/users/{userKey} 下'),
+    registerUserWorkspaces: z.boolean().default(true)
+        .description('把用户目录登记成 dsh 工作区（工作台左侧按用户分组）。用户太多时可关掉，目录和会话不受影响'),
+    agentPreset: z.string().default('').description('新会话挂的 Agent preset，填业务入口插件声明的那个；留空则不挂（用 profile 顶层的提示词和工具）'),
+    appName: z.string().default('DSH Serve').description('GET /info 返回的应用名'),
+    componentEventAliases: z.array(z.string()).default([])
+        .description('除 dsh-serve/component 外，还当作组件事件接收的 cordis 事件名（业务插件沿用旧事件名时填）'),
+    contextKeys: z.array(z.string()).default(DEFAULT_CONTEXT_KEYS).description('网关注入的 inputs 里，拼进首条消息给模型看的字段'),
+    pingIntervalMs: z.natural().default(10000).description('流式响应的保活间隔'),
+    maxBodyBytes: z.natural().default(4 * 1024 * 1024).description('请求体上限'),
+    legacyComponentChannels: z.array(z.string()).default([])
+        .description('保持旧格式的渠道（inputs.channel 取值）：组件以 <COMPONENT> 原文留在正文里、不拆事件。只用于客户端来不及适配时临时回退'),
+    idleReleaseMs: z.natural().default(10 * 60 * 1000)
+        .description('会话空闲多久后从内存释放；下次续聊时从会话日志恢复，内容不丢。0 表示不释放（内存只增不减，直到重启）'),
+    maxConcurrentTurns: z.natural().default(50)
+        .description('同时进行的回答数上限，超过时返回 429 too_many_requests。0 表示不限'),
+    maxConcurrentUploads: z.natural().min(1).default(8).description('同时处理的上传数，超出的排队'),
+    fileUrlSeconds: z.natural().min(60).default(24 * 3600).description('附件地址的有效期；历史消息每次读取都重新生成'),
+});
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+function sendJson(res, status, body) {
+    if (res.headersSent)
+        return;
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(body));
+}
+const sendError = (res, status, code, message) => sendJson(res, status, errorBody(status, code, message));
+class BodyTooLarge extends Error {
+}
+async function readJson(req, limit) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+        size += chunk.length;
+        if (size > limit)
+            throw new BodyTooLarge('request body too large');
+        chunks.push(chunk);
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw)
+        return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+}
+const str = (v) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+/** dsh 一轮出错时给的是普通对象 LlmFailure，不是 Error，直接 String() 会变成 [object Object] */
+function errText(e) {
+    if (typeof e !== 'object' || e === null)
+        return String(e);
+    const message = e.message;
+    if (typeof message === 'string' && message)
+        return message;
+    if (e instanceof Error)
+        return e.name;
+    try {
+        return JSON.stringify(e);
+    }
+    catch {
+        return '未知错误';
+    }
+}
+const attachmentBlock = (f) => f.kind === 'image'
+    ? { type: 'image', attachment: f.ref }
+    : { type: 'file', attachment: f.ref };
+export function apply(ctx, config) {
+    const dataDir = config.dataDir || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'client-api');
+    // 存哪里由环境变量定，不放配置：部署方覆盖 config 时是整个替换，漏写一项就会悄悄退回文件
+    const pgOptions = pgFromEnv(process.env);
+    const store = pgOptions ? new PgConversationStore(dataDir, pgOptions, (message) => { ctx.logger.warn(message); }) : new ConversationStore(dataDir);
+    let ready;
+    /** 失败时这次请求报错，下次请求重试：库晚一点恢复也不用重启 */
+    const ensureReady = () => ready ??= store.init().then((n) => { if (n)
+        ctx.logger.info(pgOptions ? 'client-api: 会话索引已搬进 PG，共 %d 个会话' : 'client-api: 旧会话索引已按用户拆开，共 %d 个会话', n); }, (error) => { ready = undefined; throw error; });
+    ensureReady().catch((error) => { ctx.logger.warn('client-api: 会话索引没就绪，下次请求时重试：%s', errText(error)); });
+    /** 正在处理的对话请求；停止时要等它们存完再关库 */
+    const active = new Set();
+    ctx.effect(() => async () => {
+        await Promise.race([Promise.allSettled([...active]), new Promise(resolve => setTimeout(resolve, 5000).unref())]);
+        await store.close();
+    }, 'client-api.store');
+    const keyRef = credentialRef(config.apiKeyEnv);
+    const cwd = config.cwd || process.cwd();
+    const prefix = config.routePrefix.replace(/\/+$/, '');
+    const live = new Map();
+    /** 正在释放的会话：同一会话这时来新消息，要等释放完再恢复，否则会撞上会话写入锁 */
+    const closing = new Map();
+    const running = new Map();
+    const busy = new Set();
+    const uploads = new Slots(config.maxConcurrentUploads);
+    const attachments = () => ctx.get('attachments');
+    /** 附件的临时地址；没有 OSS 时为 null。生成失败只告警，不影响历史消息的文字 */
+    async function urlOf(file) {
+        try {
+            return await attachments()?.publicUrl?.(file.kind, file.ref, { expiresSeconds: config.fileUrlSeconds, ...(file.kind === 'file' ? { filename: file.name } : {}) }) ?? null;
+        }
+        catch (e) {
+            ctx.logger.warn('client-api: 生成附件地址失败 file=%s: %s', file.id, errText(e));
+            return null;
+        }
+    }
+    async function upload(req, res) {
+        const user = str(req.headers['x-user-id']).trim();
+        if (!user) {
+            req.resume();
+            return sendError(res, 400, 'invalid_param', 'X-User-Id header is required');
+        }
+        const service = attachments();
+        if (!service) {
+            req.resume();
+            return sendError(res, 503, 'attachments_unavailable', '附件服务不可用');
+        }
+        const file = await uploads.run(() => receiveUpload(req, service));
+        await store.putFile(user, file);
+        sendJson(res, 201, uploadItem(file, user, await urlOf(file)));
+    }
+    /** files[] → 这个用户自己上传过的附件。外部地址、别人的附件一律拒绝；从不按客户端给的地址去下载 */
+    async function resolveFiles(raw, user) {
+        if (raw === undefined || raw === null)
+            return [];
+        if (!Array.isArray(raw))
+            throw new BadFile('files must be an array');
+        return Promise.all(raw.map(async (item) => {
+            const f = obj(item);
+            let found;
+            if (f.transfer_method === 'local_file')
+                found = await store.getFile(user, str(f.upload_file_id));
+            else if (f.transfer_method === 'remote_url') {
+                const known = attachments()?.identifyUrl?.(str(f.url));
+                found = known && await store.findFile(user, known.kind, known.sha256);
+            }
+            else
+                throw new BadFile('files[].transfer_method must be local_file or remote_url');
+            if (!found)
+                throw new BadFile('附件不存在，请重新上传');
+            return found;
+        }));
+    }
+    const legacyChannels = new Set(config.legacyComponentChannels);
+    /** 这一轮的请求渠道是否保持旧格式（历史消息按该轮当时的 inputs 判断） */
+    const isLegacy = (inputs) => legacyChannels.has(str(inputs?.channel));
+    const warnInvalid = (parts, messageId) => {
+        for (const p of parts)
+            ctx.logger.warn('client-api: 丢弃组件（%s）message_id=%s raw=%s', p.reason, messageId, p.raw.slice(0, 200));
+    };
+    /** 把新会话挂到用户的工作区；只影响工作台怎么显示，失败只记日志，不影响对话 */
+    async function attachWorkspace(dir, user, id) {
+        const registry = config.registerUserWorkspaces ? ctx.get('workspaceRegistry') : undefined;
+        if (!registry)
+            return;
+        try {
+            const workspace = await registry.create(dir, user);
+            await workspace.attachSession(id);
+        }
+        catch (e) {
+            ctx.logger.warn('client-api: 登记用户工作区失败 dir=%s session=%s: %s', dir, id, errText(e));
+        }
+    }
+    async function agentFor(conversationId, isNew, user) {
+        const id = conversationId;
+        await closing.get(conversationId);
+        const cached = live.get(conversationId);
+        const already = ctx.agents.get(id);
+        if (already) {
+            if (cached?.agent !== already)
+                live.set(conversationId, { agent: already, lastUsed: Date.now() });
+            return already;
+        }
+        const selection = ctx.agentDefaultModel.currentSelection();
+        const setup = async (agentCtx) => {
+            const presets = ctx.get('agentPresets');
+            if (config.agentPreset && presets)
+                await presets.mount(agentCtx, config.agentPreset);
+            installModelSelection(agentCtx);
+        };
+        let handle;
+        let dir;
+        if (isNew) {
+            dir = join(cwd, 'users', userKey(user));
+            await mkdir(dir, { recursive: true });
+            const meta = config.agentPreset && ctx.get('agentPresets') ? { cwd: dir, agentPreset: config.agentPreset } : { cwd: dir };
+            handle = await ctx.agents.create({ sessionId: id, meta, agentOptions: { ...selection }, setup });
+        }
+        else {
+            // 续聊沿用会话创建时的工作目录：0.4.x 的旧会话仍在 cwd 下
+            handle = await ctx.agents.resume({ resumeSessionId: id, agentOptions: { ...selection }, setup });
+        }
+        const opened = handle;
+        live.set(conversationId, { agent: opened.agent, dispose: () => opened.dispose(), lastUsed: Date.now() });
+        if (dir)
+            await attachWorkspace(dir, user, id);
+        return opened.agent;
+    }
+    /** 把空闲超时的会话从内存释放。逐个释放，避免同一时刻集中落盘卡住事件循环 */
+    let sweeping = false;
+    async function releaseIdle() {
+        if (sweeping)
+            return;
+        sweeping = true;
+        try {
+            for (const [id, entry] of [...live]) {
+                if (busy.has(id) || live.get(id) !== entry)
+                    continue;
+                // 本插件没在用、但网页端正在同一会话里对话：算作使用中
+                if (entry.agent.status === 'running') {
+                    entry.lastUsed = Date.now();
+                    continue;
+                }
+                if (Date.now() - entry.lastUsed < config.idleReleaseMs)
+                    continue;
+                live.delete(id);
+                if (!entry.dispose || ctx.agents.get(id) !== entry.agent)
+                    continue;
+                const done = entry.dispose()
+                    .catch((e) => { ctx.logger.warn('client-api: 释放空闲会话失败 session=%s: %s', id, errText(e)); })
+                    .finally(() => { closing.delete(id); });
+                closing.set(id, done);
+                await done;
+            }
+        }
+        finally {
+            sweeping = false;
+        }
+    }
+    /** 跑一轮：逐字回调 onDelta、插件直接发来的组件回调 onComponent；返回模型输出的原文和错误（如有） */
+    async function runTurn(agent, text, files, turn, onDelta, onComponent) {
+        let answer = '';
+        let error;
+        const offStream = ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
+            if (subject !== agent || frame.type !== 'chunk' || turn.stopped)
+                return;
+            const chunk = frame.chunk;
+            if (chunk.type === 'text-delta' && chunk.text) {
+                answer += chunk.text;
+                onDelta(chunk.text);
+            }
+        });
+        const offComponents = [COMPONENT_EVENT, ...config.componentEventAliases].map(event => ctx.on(event, (payload) => {
+            if (payload?.sessionId === agent.session.id && !turn.stopped)
+                onComponent(emittedComponent(payload));
+        }));
+        const offComponent = () => { for (const off of offComponents)
+            off(); };
+        const offErr = ctx.on('agent/error', ({ agent: subject, error: e }) => { if (subject === agent)
+            error = e; });
+        const offEnd = ctx.on('session/event', (session, event) => {
+            if (session === agent.session && event.type === 'turn/end' && event.data.reason.kind === 'error')
+                error = event.data.reason.error;
+        });
+        try {
+            await agent.whenIdle();
+            agent.followup(createUserMessage({ content: [{ type: 'text', text }, ...files.map(attachmentBlock)], source: { kind: 'user' } }));
+            // followup 只是入队：让出一拍，等这一轮真正开始后再等空闲
+            await new Promise(resolve => setTimeout(resolve, 0));
+            await agent.whenIdle();
+            await ctx.get('sessions')?.flush(agent.session);
+        }
+        finally {
+            offStream();
+            offComponent();
+            offErr();
+            offEnd();
+        }
+        return { answer, error };
+    }
+    async function chatMessages(res, body) {
+        const query = str(body.query).trim();
+        const user = str(body.user);
+        const inputs = obj(body.inputs);
+        if (!query)
+            return sendError(res, 400, 'invalid_param', 'query is required');
+        if (!user)
+            return sendError(res, 400, 'invalid_param', 'user is required');
+        await store.loadUser(user);
+        let conversationId = str(body.conversation_id);
+        const isNew = !conversationId;
+        let conv;
+        if (isNew) {
+            conversationId = randomUUID();
+            conv = { id: conversationId, user, name: conversationName(query), inputs, status: 'normal', created_at: nowSeconds(), updated_at: nowSeconds(), messages: [] };
+        }
+        else {
+            conv = store.get(conversationId, user);
+            if (!conv)
+                return sendError(res, 404, 'not_found', 'Conversation Not Exists.');
+        }
+        const files = await resolveFiles(body.files, user);
+        if (busy.has(conversationId))
+            return sendError(res, 400, 'conversation_busy', '上一条回复还没结束');
+        // busy 里每项就是一轮正在进行的回答
+        if (config.maxConcurrentTurns > 0 && busy.size >= config.maxConcurrentTurns) {
+            ctx.logger.warn('client-api: 同时回答数已达上限 %d，拒绝新提问', config.maxConcurrentTurns);
+            return sendError(res, 429, 'too_many_requests', '当前使用的人较多，请稍后再试');
+        }
+        busy.add(conversationId);
+        const r = { taskId: randomUUID(), messageId: randomUUID(), conversationId, createdAt: nowSeconds() };
+        const streaming = body.response_mode === 'streaming';
+        const t0 = Date.now();
+        let closed = false;
+        let ping;
+        const write = (s) => { if (!closed)
+            res.write(s); };
+        try {
+            const agent = await agentFor(conversationId, isNew, user);
+            if (isNew) {
+                store.put(conv);
+                await store.save(user, conv);
+            }
+            const turn = { agent, stopped: false };
+            running.set(r.taskId, turn);
+            if (streaming) {
+                res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
+                res.on('close', () => { closed = true; });
+                ping = setInterval(() => write(SSE_PING), config.pingIntervalMs);
+            }
+            const text = (isNew ? contextBlock(inputs, config.contextKeys) : '') + query;
+            const legacy = isLegacy(inputs);
+            const splitter = new ComponentSplitter();
+            const parts = [];
+            /** 插件直接发来、等正文里的半个标签或未闭合组件收完再下发的组件 */
+            const waiting = [];
+            let emitted = false;
+            const message = (answer) => { if (streaming)
+                write(sseFrame({ event: 'message', ...refs(r), answer })); };
+            const deliver = (batch) => {
+                for (const p of batch) {
+                    parts.push(p);
+                    if (p.kind === 'invalid')
+                        warnInvalid([p], r.messageId);
+                    else if (!streaming || legacy)
+                        continue;
+                    else if (p.kind === 'text')
+                        message(p.text);
+                    else
+                        write(sseFrame({ event: p.type, ...refs(r), ...(p.scene ? { scene: p.scene } : {}), data: p.data }));
+                }
+            };
+            const deliverWaiting = () => {
+                for (const p of waiting.splice(0)) {
+                    deliver([p]);
+                    if (legacy && p.kind === 'component')
+                        message(componentText(p));
+                }
+            };
+            const onDelta = (delta) => {
+                if (legacy)
+                    message(delta);
+                deliver(splitter.push(delta));
+                if (!splitter.pending)
+                    deliverWaiting();
+            };
+            const onComponent = (p) => {
+                if (p.kind === 'component')
+                    emitted = true;
+                waiting.push(p);
+                if (!splitter.pending)
+                    deliverWaiting();
+            };
+            const { answer, error } = await runTurn(agent, text, files, turn, onDelta, onComponent);
+            deliver(splitter.end());
+            deliverWaiting();
+            const converted = partsToEvents(parts);
+            const failed = error !== undefined && !answer && !emitted && !turn.stopped;
+            const record = {
+                id: r.messageId, query, answer, ...(emitted ? { events: converted.events } : {}), inputs, ...(files.length ? { files } : {}), created_at: r.createdAt,
+                status: failed ? 'error' : 'normal', error: failed ? errText(error) : null,
+            };
+            conv.messages.push(record);
+            conv.updated_at = nowSeconds();
+            await store.save(user, conv);
+            const metadata = usageMetadata((Date.now() - t0) / 1000);
+            if (streaming) {
+                write(failed
+                    ? sseFrame({ event: 'error', ...refs(r), status: 500, code: 'dsh_error', message: errText(error) })
+                    : sseFrame({ event: 'message_end', ...refs(r), metadata, files: [] }));
+                res.end();
+            }
+            else if (failed) {
+                sendError(res, 500, 'dsh_error', errText(error));
+            }
+            else if (legacy) {
+                sendJson(res, 200, { event: 'message', ...refs(r), mode: 'advanced-chat', answer: messageItem(conv, record, true).answer, metadata });
+            }
+            else {
+                sendJson(res, 200, { event: 'message', ...refs(r), mode: 'advanced-chat', answer: converted.answer, events: converted.events, metadata });
+            }
+        }
+        catch (e) {
+            ctx.logger.warn('client-api: chat failed: %s', e instanceof Error ? e.stack : e);
+            if (streaming && res.headersSent) {
+                write(sseFrame({ event: 'error', ...refs(r), status: 500, code: 'internal', message: errText(e) }));
+                res.end();
+            }
+            else {
+                sendError(res, 500, 'internal', errText(e));
+            }
+        }
+        finally {
+            if (ping)
+                clearInterval(ping);
+            busy.delete(conversationId);
+            const entry = live.get(conversationId);
+            if (entry)
+                entry.lastUsed = Date.now();
+            running.delete(r.taskId);
+        }
+    }
+    async function route(req, res) {
+        const url = new URL(req.url ?? '/', 'http://placeholder');
+        const path = url.pathname.slice(prefix.length).replace(/\/+$/, '') || '/';
+        const method = req.method ?? 'GET';
+        const q = url.searchParams;
+        if (method === 'POST' && path === '/files/upload')
+            return upload(req, res);
+        const body = method === 'POST' || method === 'DELETE' ? await readJson(req, config.maxBodyBytes) : {};
+        const user = str(body.user) || q.get('user') || '';
+        let m;
+        if (method === 'POST' && path === '/chat-messages') {
+            const turn = chatMessages(res, body);
+            active.add(turn);
+            try {
+                return await turn;
+            }
+            finally {
+                active.delete(turn);
+            }
+        }
+        if (method === 'POST' && (m = path.match(/^\/chat-messages\/([^/]+)\/stop$/))) {
+            const turn = running.get(m[1]);
+            if (turn && !turn.stopped) {
+                turn.stopped = true;
+                turn.agent.cancel({ kind: 'user' });
+            }
+            return sendJson(res, 200, { result: 'success' });
+        }
+        if (user)
+            await store.loadUser(user);
+        if (method === 'GET' && path === '/conversations') {
+            const limit = clampLimit(q.get('limit'));
+            const page = store.list(user, limit, q.get('last_id'));
+            return sendJson(res, 200, { limit, has_more: page.hasMore, data: page.data.map(conversationItem) });
+        }
+        if ((m = path.match(/^\/conversations\/([^/]+)$/)) && method === 'DELETE') {
+            const c = store.get(m[1], user);
+            if (!c)
+                return sendError(res, 404, 'not_found', 'Conversation Not Exists.');
+            c.status = 'deleted';
+            await store.save(user, c);
+            res.writeHead(204);
+            res.end();
+            return;
+        }
+        if (method === 'POST' && (m = path.match(/^\/conversations\/([^/]+)\/name$/))) {
+            const c = store.get(m[1], user);
+            if (!c)
+                return sendError(res, 404, 'not_found', 'Conversation Not Exists.');
+            const nameValue = str(body.name).trim();
+            if (nameValue)
+                c.name = nameValue.slice(0, 100);
+            await store.save(user, c);
+            return sendJson(res, 200, conversationItem(c));
+        }
+        if (method === 'GET' && path === '/messages') {
+            const c = store.get(q.get('conversation_id') ?? '', user);
+            if (!c)
+                return sendError(res, 404, 'not_found', 'Conversation Not Exists.');
+            const limit = clampLimit(q.get('limit'));
+            const page = store.messages(c, limit, q.get('first_id'));
+            const data = await Promise.all(page.data.map(async (x) => messageItem(c, x, isLegacy(x.inputs), await Promise.all((x.files ?? []).map(async (f) => messageFileItem(f, await urlOf(f)))))));
+            return sendJson(res, 200, { limit, has_more: page.hasMore, data });
+        }
+        if (method === 'POST' && (m = path.match(/^\/messages\/([^/]+)\/feedbacks$/))) {
+            const found = store.findMessage(m[1], user);
+            if (!found)
+                return sendError(res, 404, 'not_found', 'Message Not Exists.');
+            const rating = body.rating === 'like' || body.rating === 'dislike' ? body.rating : null;
+            found.message.feedback = rating;
+            found.message.feedbackContent = str(body.content) || null;
+            await store.save(user, found.conversation);
+            return sendJson(res, 200, { result: 'success' });
+        }
+        if (method === 'GET' && path === '/parameters') {
+            return sendJson(res, 200, { opening_statement: '', suggested_questions: [], user_input_form: [], file_upload: { enabled: true, image: { enabled: true, transfer_methods: ['local_file', 'remote_url'] } }, system_parameters: {} });
+        }
+        if (method === 'GET' && path === '/info')
+            return sendJson(res, 200, { name: config.appName, description: '', tags: [], mode: 'advanced-chat' });
+        return sendError(res, 404, 'not_found', 'client-api 未实现：' + method + ' ' + prefix + path);
+    }
+    async function handler(req, res) {
+        try {
+            await ensureReady();
+            const expected = (await resolveCredentialRef(ctx, keyRef))?.trim() ?? '';
+            if (!bearerMatches(req.headers.authorization, expected, timingSafeEqual)) {
+                return sendError(res, 401, 'unauthorized', 'Access token is invalid');
+            }
+            await route(req, res);
+        }
+        catch (e) {
+            if (e instanceof BodyTooLarge)
+                return sendError(res, 413, 'request_too_large', e.message);
+            if (e instanceof BadFile)
+                return sendError(res, 400, 'invalid_param', e.message);
+            if (e instanceof SyntaxError)
+                return sendError(res, 400, 'invalid_param', 'request body is not valid JSON');
+            ctx.logger.warn('client-api: request failed: %s', e instanceof Error ? e.stack : e);
+            sendError(res, 500, 'internal', errText(e));
+        }
+    }
+    ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: prefix, auth: 'anonymous', handler }), 'client-api.routes');
+    if (config.idleReleaseMs > 0) {
+        ctx.effect(() => {
+            const timer = setInterval(() => { void releaseIdle(); }, Math.min(60_000, Math.max(10, config.idleReleaseMs / 4)));
+            timer.unref();
+            return () => { clearInterval(timer); };
+        }, 'client-api.release-idle');
+    }
+    ctx.effect(() => () => { for (const turn of running.values())
+        turn.agent.cancel({ kind: 'user' }); }, 'client-api.cancel-running');
+}

@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// 在 dsh 网页（工作台）的终端里重启 dsh，让「请重启 DSH」的插件更新生效。放在数据目录的 $DSH_HOME/bin/ 下（安装见 README）。
+//   $DSH_HOME/bin/restart-dsh           检查后输入 yes 重启
+//   $DSH_HOME/bin/restart-dsh --check   只检查，不重启
+// 原理：给 dsh 主进程发 SIGTERM，它正常退出 -> 容器退出 -> K8S（restartPolicy: Always）拉起同一个 Pod 里的新容器。
+// 不需要 K8S 权限。只能由人在终端里运行：标准输入不是终端时拒绝重启。
+'use strict'
+const fs = require('node:fs')
+const readline = require('node:readline')
+
+const DSH_HOME = process.env.DSH_HOME
+if (!DSH_HOME) { console.error('没有 DSH_HOME 环境变量：只能在 dsh 容器里运行'); process.exit(1) }
+const LOGS = DSH_HOME + '/logs'
+const checkOnly = process.argv.includes('--check')
+// 按容器时区（镜像的 TZ）显示
+const local = (value) => new Date(value).toLocaleString('sv-SE', { timeZoneName: 'short' })
+const die = (message) => { console.error(message); process.exit(1) }
+
+/** 容器里的全部进程；读的途中退出的进程跳过。 */
+function processes() {
+  return fs.readdirSync('/proc').filter(name => /^\d+$/.test(name)).flatMap((pid) => {
+    try {
+      const argv = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean)
+      const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8')
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+      return [{ pid: Number(pid), ppid: Number(fields[1]), startTicks: Number(fields[19]), argv }]
+    } catch { return [] }
+  })
+}
+
+/** 最近几分钟的提问（网页和 client-api），来自运维日志插件 ops-log 写的文件；没装它就查不到。client-api 的路由前缀按默认的 /v1 找。 */
+function recentPrompts(minutes) {
+  const since = Date.now() - minutes * 60000
+  const files = fs.existsSync(LOGS) ? fs.readdirSync(LOGS).filter(f => /^ops-\d{8}\.jsonl$/.test(f)).sort().slice(-2) : []
+  return files.flatMap(f => fs.readFileSync(LOGS + '/' + f, 'utf8').split('\n')).flatMap((line) => {
+    if (!line.includes('/session/prompt') && !line.includes('/v1/chat-messages')) return []
+    try {
+      const r = JSON.parse(line)
+      return r.source === 'request' && r.method === 'POST' && Date.parse(r.ts) >= since ? [r] : []
+    } catch { return [] }
+  })
+}
+
+const all = processes()
+// tini（PID 1）的直接子进程里，命令是 dsh --profile web 的那个
+const found = all.filter(p => p.ppid === 1 && p.argv.some(a => /\/dsh$/.test(a)) && p.argv.includes('--profile') && p.argv.includes('web'))
+if (found.length !== 1) die('没有找到唯一的 dsh 主进程（找到 ' + found.length + ' 个），不重启，请联系运维。')
+const dsh = found[0]
+const upMinutes = (Number(fs.readFileSync('/proc/uptime', 'utf8').split(' ')[0]) - dsh.startTicks / 100) / 60
+console.log('dsh 进程 ' + dsh.pid + '，已运行 ' + Math.floor(upMinutes) + ' 分钟')
+
+if (all.some(p => p.argv.some(a => /(^|\/)pnpm(\.[cm]?js)?$/.test(a)))) die('有插件正在安装或卸载，等它完成再重启。')
+
+const prompts = recentPrompts(10)
+if (prompts.length === 0) console.log('最近 10 分钟没有人提问')
+else {
+  console.log('注意：最近 10 分钟有 ' + prompts.length + ' 次提问，重启会打断还没答完的回答：')
+  for (const r of prompts.slice(-5)) console.log('  ' + local(r.ts) + '  ' + (r.user || r.auth) + '  ' + r.path)
+}
+if (upMinutes < 10) console.log('注意：dsh 10 分钟内刚启动过，连续重启时 K8S 会逐次延长等待时间')
+
+if (checkOnly) { console.log('只检查，没有重启'); process.exit(0) }
+if (!process.stdin.isTTY) die('只能在终端里由人运行，没有重启。')
+
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+rl.question('确认重启 dsh？所有人的页面会短暂断开。输入 yes 继续：', (answer) => {
+  rl.close()
+  if (answer.trim() !== 'yes') { console.log('已取消'); return }
+  fs.mkdirSync(LOGS, { recursive: true })
+  fs.appendFileSync(LOGS + '/restart.jsonl', JSON.stringify({
+    ts: new Date().toISOString(), event: 'manual-restart', session: process.env.DSH_SESSION_ID || null, dshPid: dsh.pid,
+  }) + '\n')
+  console.log('正在重启，稍后刷新页面，新建会话验证。')
+  process.kill(dsh.pid, 'SIGTERM')
+})

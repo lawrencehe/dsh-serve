@@ -1,0 +1,195 @@
+# @dsh-serve/dsh-plugin-client-api
+
+**接入层**插件：面向客户端的接口——对话（流式 / 非流式）、会话与消息、反馈、组件事件，按用户隔离会话并注入请求上下文。报文格式沿用 Dify Service API：Java 网关的 `/proxy/**` 是字节级透传（去掉前缀后拼到
+`DIFY_BASE_URL`，注入 `Authorization`、`user`、`inputs`），把 `DIFY_BASE_URL` 指到装了本插件的 dsh，
+**网关和前端不改代码**就能接 dsh。
+
+新会话挂配置项 `agentPreset` 指定的入口 preset（业务方的入口插件声明；默认留空、不挂），所以网关进来的请求面对的就是那个 agent，
+和在 dsh 网页端选同一个 agent 用的是同一套能力。
+
+## 接口
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /v1/chat-messages` | `response_mode` 为 `streaming`（标准 SSE：逐字 `message` 帧、组件事件帧、`message_end`，见下文「流式组件事件」）或 `blocking`。`conversation_id` 为空新建会话，否则续聊；它就是 dsh 的会话 id |
+| `POST /v1/chat-messages/:task_id/stop` | 取消这一轮，之后不再下发 `message` 帧，以 `message_end` 结束 |
+| `GET /v1/conversations` | 按 `user` 过滤，按更新时间倒序，`last_id` 翻页 |
+| `POST /v1/conversations/:id/name`、`DELETE /v1/conversations/:id` | 改名、删除 |
+| `GET /v1/messages` | 正序，`first_id` 向前翻页 |
+| `POST /v1/messages/:id/feedbacks` | `like` / `dislike` / `null` |
+| `GET /v1/parameters`、`GET /v1/info` | 静态值 |
+
+- 鉴权：`Authorization: Bearer <key>`，key 的值等于凭据 `DSH_SERVE_CLIENT_API_KEY`（网关的 `DIFY_API_KEY` 配成同一个值）。路由用 dsh 的 `auth: 'anonymous'`，不走 dsh 自己的登录。
+- 会话归属：按网关注入的 `user` 隔离，别人的会话一律按「不存在」返回 404。每个用户另有自己的工作区，见下文「用户工作区与会话文件」。
+- 网关注入的 `inputs` 里 `contextKeys` 列出的字段（`scene`、`channel`、`user_id`、`role_id`、`reference_time` 等），拼成一段「请求上下文」放在会话第一条消息前给模型看。
+- 错误体与 Dify 相同：`{code, message, status}`。
+
+## 安装
+
+平台插件里它排在 `session-postgres`、`attachment-oss` 之后；业务的入口插件要先于它装好（运行时要用入口 preset）：
+
+```bash
+dsh plugin --profile <profile> add "git+ssh://git@github.com/<账号>/dsh-serve.git#<提交号>&path:/plugins/client-api"
+```
+
+要求 profile 里有 `@deepseek-ai/dsh-host-webserver`（`web` profile 自带）。接口 key 放 dsh 凭据文件
+`$DSH_HOME/.credentials.yaml` 的 `refs.DSH_SERVE_CLIENT_API_KEY`，或同名环境变量（没有凭据服务的组合只读环境变量）。
+
+> **面向网关的实例不要用带终端、shell 的 `web` profile 直接对外**：dsh 的 web 界面没有多用户隔离。建议用只含必要插件的 profile，
+> HTTP 服务只绑 `127.0.0.1`，和网关放在同一个 Pod 里（sidecar），由网关负责用户鉴权。部署清单由部署方维护，不在本仓库。
+
+## 组件事件
+
+组件有两个来源，校验规则和下发格式完全相同，可以混用：
+
+1. **业务插件直接发（0.4.0 起，推荐）**：组件不进模型正文，也不用拼 JSON 文本。
+
+   ```ts
+   ctx.emit('dsh-serve/component', {
+     sessionId: exec.agent.id,   // 工具里；在 llm/stream 监听里用 options.sessionId
+     scene: 'ask', type: 'table', data: { format: 'markdown', content: '| 项目 | … |' },
+   })
+   ```
+
+2. **兜底转换**：还没迁移的插件在回答里输出的 `<COMPONENT>{"scene":"…","type":"…","data":{…}}</COMPONENT>`。全部插件迁完前一直保留。
+
+直接发时注意：
+
+- **同一个组件只用一种方式**，两种都发会下发两次，这里不去重。
+- **位置就是发出的时刻**：要排在某段正文前面，就在 `yield` 那段正文之前发。正文正好停在半个标签或没闭合的 `<COMPONENT>` 里时，等它收完再下发。
+- **模型看不到直接发的组件**：下一轮要用到的内容（如让用户选的选项），在正文或工具结果里留一句。
+- `sessionId` 必须是网关请求所在的会话，子 agent 的会话不会转发。没有网关请求在等时（如在 dsh 网页端聊天）没人接收，等于空操作。
+- 要求实例上的 client-api 不低于 0.4.0，否则组件会丢：**先升 client-api，再装迁移后的业务插件**。
+
+对客户端来说，组件**不再夹在正文里**：
+streaming 时拆成独立的标准 SSE 事件下发，blocking 返回和历史消息里 `answer` 只含正文、另带按顺序的 `events`。Dify 的流式接口不能自定义事件，才有了把组件塞进正文的做法；dsh 没有这个限制，这里改回标准做法。
+
+每一帧都有 `event:` 行，`data` 的 JSON 里也保留同名 `event` 字段和 Dify 的标识字段（只读 `data:` 行、从 JSON 取事件名的解析器照样能用）：
+
+```text
+event: message
+data: {"event":"message","task_id":"…","message_id":"…","id":"…","conversation_id":"…","created_at":1765700000,"answer":"明细见下表："}
+
+event: table
+data: {"event":"table","task_id":"…","message_id":"…","id":"…","conversation_id":"…","created_at":1765700000,"scene":"ask","data":{"format":"markdown","content":"| 项目 | … |"}}
+
+event: message_end
+data: {"event":"message_end", …}
+```
+
+| 项 | 规则 |
+| --- | --- |
+| 事件名 | 组件的 `type` 原样使用（`table`、`echarts`、`slot`、`suggestion`、`navigation`、`card`、`image`、`source`、`video`、`step`、`voice`、`gantt`、`ask`、`language_switch`、`color_switch` 等），不新造类型；同一个 `type` 在不同 `scene` 下靠 `scene` 区分 |
+| `scene`、`data` | 原样搬到帧的顶层；原组件没有 `data` 时为 `{}`，没有 `scene` 时不带 |
+| 顺序 | 与 `<COMPONENT>` 原来在正文里的位置、或直接发出的时刻一致；组件前后的空行原样留在相邻的 `message` 里 |
+| 完整性 | 一个组件就是一帧，JSON 完整，不用跨帧拼接 |
+| 坏组件 | JSON 解析失败、`type` 不合法（只允许小写字母、数字、下划线，字母开头）、与 Dify 事件名冲突（`message`、`message_end`、`error`、`ping` 等，见 `RESERVED_EVENTS`）的不下发，记告警日志；一轮结束时没闭合的组件同样丢弃 |
+| 渠道 | 所有渠道都是事件格式。配置 `legacyComponentChannels` 里列出的渠道（默认空）回到旧格式：流式、blocking、历史都是带 `<COMPONENT>` 的原文、无 `events`，只用于客户端来不及适配时临时回退（改配置后重启 dsh） |
+| 不变 | `message_end`、`error`、`ping`；存储里仍有模型输出的原文，该轮有直接发的组件时另存按顺序的 `events`，其余在读出时转换，旧会话不用迁移 |
+
+blocking 返回与 `/v1/messages` 的每条消息（`events` 每项与流式帧同形，只是不带标识字段；相邻正文合并成一条 `message`）：
+
+```json
+{
+  "event": "message", "message_id": "…", "conversation_id": "…", "mode": "advanced-chat",
+  "answer": "明细见下表：\n\n",
+  "events": [
+    {"event": "message", "answer": "明细见下表：\n\n"},
+    {"event": "table", "scene": "ask", "data": {"format": "markdown", "content": "| 项目 | … |"}}
+  ],
+  "metadata": {…}
+}
+```
+
+`answer` 是全部正文拼起来的结果，只要文字的调用方可以只读它；要渲染卡片的按 `events` 顺序处理。
+
+实现：`src/protocol.ts` 的 `ComponentSplitter` 把模型的逐字输出切成「正文 / 组件」，正文立即下发，只扣住末尾可能是半个开标签的几个字符；
+组件等到闭合标签再整个交出。设计说明见仓库 `docs/DSH-Serve.md`「组件事件」。
+
+## 用户工作区与会话文件（0.5.0 起）
+
+每个用户的数据都能按用户找到，互不混放：
+
+| 内容 | 位置 |
+| --- | --- |
+| 工作目录 | `{cwd}/users/{userKey}/`，新会话建在这里（dsh 容器上是 `/workspace/users/…`） |
+| dsh 会话日志 | `$DSH_HOME/sessions/` 下按上面的目录自动分开 |
+| 会话归属、会话名、问答、反馈 | `{dataDir}/users/{userKey}.json`，一个用户一个文件，用到时才读；或存 PG，见下节 |
+
+- **工作台左侧按用户分组**：用户目录会登记成 dsh 工作区，名称就是用户 id。`registerUserWorkspaces: false` 只关登记，目录和会话不受影响。
+- **工作区只管归类，不是权限**：能不能访问某个会话，始终以会话文件里的 `user` 为准；在工作台里改名、隐藏会话、移除工作区都不影响 App。登记失败只记告警，不影响对话。
+- **工作台里对用户的工作区只看、不发消息**：在那里续聊或新建的内容不进会话文件，App 里看不到，但模型会记得。
+- **目录不是沙箱**：不要因为分了目录就给面客的 agent 开通用文件工具，它能读到别人的目录。
+- `userKey`：只含字母、数字、`_`、`-` 且不超过 64 位的用户 id 原样使用；其余的替换特殊字符再加哈希，不会跳出目录或互相撞名。
+- 工作目录会出现在每次模型请求里（dsh 自带行为），所以模型看得到 `userKey`。
+
+**从 0.4.x 升级**：启动时自动把 `conversations.json` 按用户拆开，全部写完后改名为 `conversations.json.migrated` 留作备份；旧会话照常列出、续聊，
+但工作目录创建后不能改，仍在原来的 `cwd`，不会出现在用户的工作区里。
+**退回 0.4.x**：先停 dsh，把 `conversations.json.migrated` 改回原名再装旧版；升级之后产生的会话和修改旧版看不到。
+
+## 会话索引存 PostgreSQL（0.7.0 起，可选）
+
+上表最后一行可以改存 PG，这样换 Pod、换容器后用户仍看得到自己的会话。对外接口不变。
+
+和 [`session-postgres`](../session-postgres/README.md)（会话日志进 PG）**共用环境变量、一起切换**，变量说明见它的 README：
+
+- 设了 `DSH_SERVE_SESSION_PG_HOST` 就用 PG，没设照旧用文件。开关不放配置：部署方覆盖 `config` 是整个替换，漏写会悄悄退回文件。
+- `DSH_SERVE_SESSION_PG_IMPORT=1`：启动时把文件里 PG 还没有的会话搬进来。不改不删文件，可重复跑；读不了的文件跳过并告警。
+- 表 `client_api_conversations` 自动建，每个会话一行。每次请求先取该用户的新改动，所以换容器不会读到旧数据；但同一用户同一时间仍只能由一个容器处理。
+- 库连不上时请求返回 500，恢复后不用重启；断库时没存上的那一轮，同一进程下次请求时补写。
+- 退回文件：去掉 `DSH_SERVE_SESSION_PG_HOST` 重启。切到 PG 之后的会话不会回到文件。
+
+## 配置项
+
+全部有默认值，定义在 `src/index.ts` 的 `Config`；部署方在 profile 的 `cordis.patch.yml` 里按 id `dsh-serve-client-api` 覆盖（`config` 整个替换）。
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `apiKeyEnv` | `DSH_SERVE_CLIENT_API_KEY` | 接口 key 的凭据名；没配时所有请求 401 |
+| `routePrefix` | `/v1` | 路由前缀 |
+| `dataDir` | `$DSH_HOME/client-api` | 会话索引目录，每个用户一个 JSON 文件；存 PG 时只在导入时读 |
+| `cwd` | 进程当前目录 | 工作目录的根，用户的会话建在 `{cwd}/users/{userKey}` 下 |
+| `registerUserWorkspaces` | `true` | 把用户目录登记成 dsh 工作区；profile 没有工作区注册表时自动跳过 |
+| `agentPreset` | 空 | 新会话挂的 preset；留空或 profile 没有 preset 注册表时不挂 |
+| `contextKeys` | `scene`、`channel`、`user_id`、`role_id`、`reference_time`、`language` | 拼进首条消息的 inputs 字段 |
+| `pingIntervalMs` | `10000` | 流式响应保活间隔 |
+| `maxBodyBytes` | 4 MiB | 请求体上限 |
+| `idleReleaseMs` | `600000` | 会话空闲多久（10 分钟）后从内存释放，下次续聊时从会话日志恢复，内容不丢。`0` 不释放，内存只增不减直到重启 |
+| `maxConcurrentTurns` | `50` | 同时进行的回答数上限，超过时返回 `429 too_many_requests`（Dify 同名错误码），提示稍后再试，不留下空会话。`0` 不限 |
+| `legacyComponentChannels` | `[]` | 保持旧格式（组件以 `<COMPONENT>` 原文留在正文里）的渠道，取 `inputs.channel` 的值；只作临时回退 |
+
+## 附件
+
+- **上传** `POST /v1/files/upload`（multipart，字段 `file`）：返回格式沿用 Dify。**不限类型和大小**，限制由前置环节做。用户只认网关带的 `X-User-Id` 头，表单里的 `user` 忽略。
+- **存储**：交给 dsh 附件服务，装了 `attachment-oss` 就进 OSS。png / jpg / webp / gif 按内容识别成图片，模型能直接看；其余（含上游图片校验不接受的）原样存成文件，模型拿到的是文件名、大小和路径，**有读文件的工具才看得到内容**。
+- **引用** `files[]`：`local_file` 给 id，`remote_url` 给上传返回的 `source_url`。只能引用自己上传过的；外部地址返回 400，服务端从不按客户端给的地址下载。
+- **地址**：`source_url` 和历史消息的 `message_files[].url` 是临时签名地址（默认 24 小时），历史每次读取都重新生成。没装 `attachment-oss` 时为空，前端改用 id 引用。
+- **归属**：存 PG 时在表 `client_api_files`，否则在 `{dataDir}/files/`。
+
+## 与 Dify 的差异
+
+经网关与 Dify 1.18.0 逐接口对比过（只看技术层面）：状态码、Content-Type、错误体一致。差异：
+
+- 流式只有 `message`、组件事件、`message_end`，没有 `workflow_*`、`node_*`、开头的 `ping`；组件按上节拆成独立事件，Dify 是夹在正文里的 `<COMPONENT>`；每帧带 `event:` 行；
+- blocking 返回和消息列表的 `answer` 只含正文、多一个 `events` 字段（Dify 的 `answer` 是带 `<COMPONENT>` 的原文）；
+- `metadata.usage` 只有 `latency`，没有 token 数和价格；
+- 消息列表没有 `agent_thoughts`、token、价格字段，`parent_message_id` 为 `null`；
+- 会话 `inputs` 只有调用方传的字段（Dify 会补齐 Start 节点的默认值）；
+- `/parameters` 只有最少的字段。
+
+## 已知限制
+
+- **没实现**：`POST /v1/workflows/run`、`sort_by`（固定按更新时间倒序）、会话名自动生成（取首问前 20 字）。
+- **协议只能是「一次请求一条流」**：回复过程中继续发消息（连续对话）这个兼容层承载不了，同一会话上一轮没结束时再发返回 `400 conversation_busy`。
+- **同一用户同一时间只能由一个 dsh 实例处理**：会话文件在内存里有缓存、没有跨进程锁，dsh 会话也是单写者。多实例要按用户固定路由，每个实例用自己的 `DSH_HOME`；把用户换到别的实例时，目标实例要重启或从未加载过这个用户（存 PG 时没有后面这条限制）。
+- **空闲释放只管本插件打开的会话**：在 dsh 网页端打开的会话归网页端管，这里不释放。并发上限也只数经本接口来的回答，不含网页端对话。
+- 客户端要认组件事件才能显示卡片；来不及适配的渠道可先用 `legacyComponentChannels` 回退。
+
+## 开发
+
+```bash
+npm install
+npm run check     # 类型检查 + 单元测试 + 构建 + lib/ 一致性；设了 DSH_SERVE_TEST_PG_URL 时连 PG 用例一起跑
+```
+
+`tests/plugin.test.ts` 用假的 dsh ctx 和真 HTTP 服务器按 Dify 协议断言（鉴权、流式帧、按用户隔离、stop、出错、并发、有无 preset），不起 dsh、不调模型。
