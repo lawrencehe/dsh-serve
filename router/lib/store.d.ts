@@ -50,6 +50,17 @@ export declare class RouteStore {
     setCapacity(instance: string, capacity: number): Promise<boolean>;
     /** 删实例登记：上面还有用户时拒绝 */
     removeInstance(instance: string): Promise<'removed' | 'missing' | 'has-users'>;
+    /**
+     * 实例改名（比如单实例阶段的名字改成 StatefulSet 的 Pod 名）：实例登记和上面的用户一起换成新名字，状态、容量不变。
+     * 两张表先加锁再改：改名期间正在分配的新用户要么排在前面（跟着一起改），要么排在后面（看到的已经是新名字），不会落在旧名字上。
+     * 路由副本缓存里的旧名字最多再用一个缓存周期（库连不上时更久），所以改名前后路由组件的实例地址要新旧名字都认得。
+     */
+    renameInstance(from: string, to: string): Promise<{
+        result: 'renamed';
+        users: number;
+    } | {
+        result: 'missing' | 'exists';
+    }>;
     /** 迁移第一步：置为 moving。返回原来的路由 */
     beginMove(user: string): Promise<Route | undefined>;
     /** 迁移最后一步：改实例、置回 active */

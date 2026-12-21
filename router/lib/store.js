@@ -133,6 +133,40 @@ export class RouteStore {
             client.release();
         }
     }
+    /**
+     * 实例改名（比如单实例阶段的名字改成 StatefulSet 的 Pod 名）：实例登记和上面的用户一起换成新名字，状态、容量不变。
+     * 两张表先加锁再改：改名期间正在分配的新用户要么排在前面（跟着一起改），要么排在后面（看到的已经是新名字），不会落在旧名字上。
+     * 路由副本缓存里的旧名字最多再用一个缓存周期（库连不上时更久），所以改名前后路由组件的实例地址要新旧名字都认得。
+     */
+    async renameInstance(from, to) {
+        if (!INSTANCE_NAME.test(to))
+            throw new Error('实例名不合法（小写字母、数字、-）：' + to);
+        const client = await this.pool.connect();
+        try {
+            await client.query('BEGIN');
+            await client.query('LOCK TABLE router_instances, router_user_routes IN SHARE ROW EXCLUSIVE MODE');
+            const taken = await client.query('SELECT 1 FROM router_instances WHERE instance = $1 UNION ALL SELECT 1 FROM router_user_routes WHERE instance = $1 LIMIT 1', [to]);
+            if (taken.rowCount) {
+                await client.query('ROLLBACK');
+                return { result: 'exists' };
+            }
+            const renamed = await client.query('UPDATE router_instances SET instance = $2, updated_at = now() WHERE instance = $1', [from, to]);
+            if (!renamed.rowCount) {
+                await client.query('ROLLBACK');
+                return { result: 'missing' };
+            }
+            const users = await client.query('UPDATE router_user_routes SET instance = $2, updated_at = now() WHERE instance = $1', [from, to]);
+            await client.query('COMMIT');
+            return { result: 'renamed', users: users.rowCount ?? 0 };
+        }
+        catch (e) {
+            await client.query('ROLLBACK').catch(() => { });
+            throw e;
+        }
+        finally {
+            client.release();
+        }
+    }
     /** 迁移第一步：置为 moving。返回原来的路由 */
     async beginMove(user) {
         const { rows } = await this.pool.query(`UPDATE router_user_routes SET state = 'moving', updated_at = now()

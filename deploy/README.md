@@ -78,7 +78,7 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 | `nas.yaml.tpl` | NAS 的静态 PV + PVC |
 | `ingress.yaml.tpl` | 公网入口，后端是登录代理；回滚 `kubectl delete -f deploy/out/ingress.yaml` |
 | `secrets.sh` | 建 / 更新 dsh 容器用的 Secret 和补丁 ConfigMap |
-| `router/` | 用户路由组件的镜像、清单模板和路由表管理脚本 `route.sh`，见 [router/README.md](router/README.md)（未验证） |
+| `router/` | 用户路由组件的镜像、清单模板和路由表管理脚本 `route.sh`，见 [router/README.md](router/README.md)（渲染出的清单未验证） |
 | `plugin-release.sh` | 插件目录按版本管理：建新版本、切换、回退 |
 | `restart-dsh` | 研发在工作台终端里自己重启 dsh 的脚本，装在 NAS 的 `$DSH_HOME/bin/` |
 | `login-url.sh` | 打印 dsh 启动 token 登录链接（有登录代理时只作应急） |

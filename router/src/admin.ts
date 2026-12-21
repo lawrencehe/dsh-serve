@@ -6,6 +6,7 @@
  *   open | close | drain <实例>            开关实例：open 接新用户，closed 不接新用户，draining 正在清空
  *   capacity <实例> <N>                    改容量
  *   remove <实例>                          删登记（上面还有用户时拒绝）
+ *   rename <旧名> <新名>                   实例改名：登记和上面的用户一起换成新名字（新名字已被占用时拒绝）
  *   where <用户>                           查用户在哪个实例
  *   move <用户> <实例> [--drain 秒]        迁移用户：置 moving → 等缓存过期加 --drain 秒 → 改实例、置回 active
  *   cancel-move <用户>                     迁移中途放弃：置回 active，实例不变
@@ -37,7 +38,7 @@ const positiveInt = (raw: string | undefined, what: string): number => {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 if (!command || command === 'help' || command === '--help') {
-  console.log('用法：route.sh <list|add|open|close|drain|capacity|remove|where|move|cancel-move|backfill> …（见 deploy/router/README.md）')
+  console.log('用法：route.sh <list|add|open|close|drain|capacity|remove|rename|where|move|cancel-move|backfill> …（见 deploy/router/README.md）')
   process.exit(command ? 0 : 1)
 }
 
@@ -90,6 +91,17 @@ async function main(): Promise<void> {
       if (r === 'has-users') fail(rest[0] + ' 上还有用户，先把用户迁走')
       if (r === 'missing') fail('没有这个实例：' + rest[0])
       out('已删除登记 ' + rest[0], { instance: rest[0], removed: true })
+      return
+    }
+    case 'rename': {
+      need(2, 'rename <旧名> <新名>')
+      const [from, to] = rest as [string, string]
+      if (from === to) fail('新旧名字相同：' + from)
+      const r = await store.renameInstance(from, to)
+      if (r.result === 'missing') fail('没有这个实例：' + from)
+      if (r.result === 'exists') fail('新名字已经被占用：' + to)
+      out(`${from} → ${to}：实例登记和 ${r.result === 'renamed' ? r.users : 0} 个用户已换成新名字。路由副本缓存里的旧名字最多再用 ${config.cacheSeconds} 秒（库连不上时更久），路由组件的实例地址要新旧名字都认得，确认没有请求再走旧名字后再去掉旧的`,
+        { from, to, renamed: true, users: r.result === 'renamed' ? r.users : 0 })
       return
     }
     case 'where': {

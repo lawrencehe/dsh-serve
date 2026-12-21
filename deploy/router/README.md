@@ -2,7 +2,7 @@
 
 设计、行为约定、配置项、题目都在 [docs/DSH-Serve.md](../../docs/DSH-Serve.md) 第十六节「用户路由」，这里只写怎么部署和怎么用管理脚本。源码在 [router/](../../router/)。
 
-**验证程度**：路由组件本身过了单元测试和目标域题目 R01～R15（`tests/e2e/router.mjs`，两个真实 dsh 实例 + 两个路由副本 + 测试库，进 CI）。本目录的镜像和清单**未验证**：还没有构建过镜像，也没有在真实集群上 apply 过；第一次用时逐步核对，卡住的地方改完提回来。
+**验证程度**：路由组件本身过了单元测试和目标域题目 R01～R16（`tests/e2e/router.mjs`，两个真实 dsh 实例 + 两个路由副本 + 测试库，进 CI）。镜像按本目录的 `Dockerfile` 构建、在一个项目的集群上部署并接过流量（单实例 + 固定地址表，2 副本）。`render.sh` 渲染出的清单本身**未验证**：那次用的是按模板手工展开的清单；第一次用渲染出的清单时逐步核对，卡住的地方改完提回来。
 
 | 文件 | 作用 |
 | --- | --- |
@@ -25,7 +25,7 @@ deploy/router/route.sh list
 # 5. 业务网关的 client-api 地址改成 http://<路由组件 Service>.<命名空间>.svc.cluster.local/v1
 ```
 
-单实例阶段 dsh 还是 Deployment：`DSH_SERVE_ROUTER_INSTANCE_URLS` 填 `{"<实例名>":"http://<dsh Service>.<命名空间>.svc.cluster.local"}`，实例名和 `DSH_SERVE_INSTANCE` 一致。改成 StatefulSet 后改用 `DSH_SERVE_ROUTER_INSTANCE_URL=http://{instance}.<Headless Service>.<命名空间>.svc.cluster.local:<端口>`，实例名就是 Pod 名。
+单实例阶段 dsh 还是 Deployment：`DSH_SERVE_ROUTER_INSTANCE_URLS` 填 `{"<实例名>":"http://<dsh Service>.<命名空间>.svc.cluster.local"}`，实例名和 `DSH_SERVE_INSTANCE` 一致。改成 StatefulSet 后改用 `DSH_SERVE_ROUTER_INSTANCE_URL=http://{instance}.<Headless Service>.<命名空间>.svc.cluster.local:<端口>`，实例名就是 Pod 名。单实例阶段起的名字和 Pod 名不一样时：先在固定地址表里加上新名字（和旧名字指向同一个实例）、重启路由组件，再 `route.sh rename <旧名> <新名>`，确认日志里没有请求再走旧名字后去掉旧的。
 
 回退：网关地址改回 dsh 的 Service。路由表留着不影响。
 
@@ -40,6 +40,7 @@ deploy/router/route.sh list
 | `open` / `close` / `drain <实例>` | `open` 接新用户；`closed` 不接新用户（老用户照常）；`draining` 表示正在清空，同样不接新用户 |
 | `capacity <实例> <N>` | 改建议用户数 |
 | `remove <实例>` | 删登记；上面还有用户时拒绝 |
+| `rename <旧名> <新名>` | 实例改名：登记和上面的用户一起换成新名字，状态、容量不变；新名字已被占用时拒绝。改名前路由组件的实例地址要新旧名字都认得（见下） |
 | `where <用户>` | 查用户在哪个实例、最近一次请求时间 |
 | `move <用户> <实例> [--drain 秒]` | 迁移：置 `moving`（期间该用户的请求返回 503）→ 等「缓存秒数 + `--drain`」→ 改实例、置回 `active`。`--drain` 默认 300 秒，等原实例上正在进行的回答结束；中途 Ctrl-C 会置回 `active`、不迁 |
 | `cancel-move <用户>` | 迁移卡住时置回 `active` |

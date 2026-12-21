@@ -1,6 +1,6 @@
 {
   "name": "@dsh-serve/router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH Serve 用户路由组件：按 X-User-Id 把 /v1 请求转给该用户所在的 dsh 实例（独立服务，不是 dsh 插件）",
   "type": "module",
   "private": true,

@@ -97,7 +97,8 @@ function makeRouter(name, extra = {}) {
     const env = {
       PATH: process.env.PATH, ...pgEnv(pgProxyPort), DSH_SERVE_SESSION_PG_HOST: '127.0.0.1',
       DSH_SERVE_CLIENT_API_KEY: KEY, DSH_SERVE_ROUTER_HOST: '127.0.0.1', DSH_SERVE_ROUTER_PORT: String(self.port),
-      DSH_SERVE_ROUTER_INSTANCE_URLS: JSON.stringify(Object.fromEntries(Object.entries(fronts).map(([n, f]) => [n, 'http://127.0.0.1:' + f.port]))),
+      // dsh-9 是 dsh-1 改名以后的名字（R16）：改名前路由组件的地址表里就要有它
+      DSH_SERVE_ROUTER_INSTANCE_URLS: JSON.stringify({ ...Object.fromEntries(Object.entries(fronts).map(([n, f]) => [n, 'http://127.0.0.1:' + f.port])), 'dsh-9': 'http://127.0.0.1:' + fronts['dsh-1'].port }),
       DSH_SERVE_ROUTER_CACHE_SECONDS: String(CACHE_SECONDS), DSH_SERVE_ROUTER_SEEN_SECONDS: '1', DSH_SERVE_ROUTER_CHECK_SECONDS: '3600', DSH_SERVE_ROUTER_SHUTDOWN_SECONDS: '5',
       ...extra,
     }
@@ -365,6 +366,32 @@ try {
   check('R15 不活跃用户回来仍在原实例（即使原实例已不接新用户），续聊正常', ret.status === 200 && ret.answer.includes('看到3个提问') && r15.instance === 'dsh-0' && fronts['dsh-0'].of('u0').length === before15 + 1, ret.answer)
   check('R15 回来后 last_seen_at 刷新，重新算作活跃', Date.now() - new Date(r15.last_seen_at).getTime() < 60_000)
   await route(['open', 'dsh-0'])
+
+  section('R16 实例改名')
+  await route(['close', 'dsh-0'])
+  const a16 = await ask(r1, 'u16', '第1问：改名之前')
+  await route(['open', 'dsh-0'])
+  const before16 = (await route(['list'])).json.instances.find((l) => l.instance === 'dsh-1')
+  check('R16 准备：新用户在 dsh-1 上', a16.status === 200 && (await routeOf('u16'))?.instance === 'dsh-1' && !!before16, a16.answer)
+  const taken16 = await route(['rename', 'dsh-1', 'dsh-0']), missing16 = await route(['rename', 'dsh-x', 'dsh-y'])
+  check('R16 新名字已被占用、旧名字没登记：都拒绝，路由表不变', taken16.code !== 0 && missing16.code !== 0 && (await routeOf('u16')).instance === 'dsh-1', taken16.err + missing16.err)
+  const rn16 = await route(['rename', 'dsh-1', 'dsh-9'])
+  const list16 = (await route(['list'])).json.instances
+  const after16 = list16.find((l) => l.instance === 'dsh-9')
+  check('R16 改名：状态、容量、人数原样带到新名字，旧名字下不再有登记和用户',
+    rn16.code === 0 && rn16.json?.users === before16.total && !!after16 && after16.state === before16.state && after16.capacity === before16.capacity && after16.total === before16.total && after16.active === before16.active && !list16.some((l) => l.instance === 'dsh-1'),
+    rn16.out + rn16.err + JSON.stringify(list16))
+  const cached16 = await ask(r1, 'u16', '第2问：缓存里还是旧名字', a16.id)
+  check('R16 缓存周期内按旧名字照常转发（地址表里新旧名字都在）', cached16.status === 200 && cached16.answer.includes('看到2个提问'), cached16.status + ' ' + cached16.answer)
+  await sleep(CACHE_SECONDS * 1000 + 200)
+  const n16 = fronts['dsh-1'].of('u16').length
+  const c16 = await ask(r1, 'u16', '第3问：改名以后', a16.id), c16b = await ask(r2, 'u16', '第4问：另一个副本', a16.id)
+  const log16 = r1.logs.filter((l) => l.event === 'request' && l.user === 'u16').at(-1)
+  check('R16 改名后原来的用户按新名字转到同一个实例，续聊正常', c16.status === 200 && c16b.answer.includes('看到4个提问') && (await routeOf('u16')).instance === 'dsh-9' && log16?.instance === 'dsh-9' && fronts['dsh-1'].of('u16').length === n16 + 2, c16.answer + ' / ' + c16b.answer + ' ' + JSON.stringify(log16))
+  await route(['close', 'dsh-0'])
+  const new16 = await ask(r2, 'u16-new', '第1问：改名以后的新用户')
+  await route(['open', 'dsh-0'])
+  check('R16 改名后新用户分到新名字', new16.status === 200 && (await routeOf('u16-new'))?.instance === 'dsh-9', new16.answer)
 
   section('日志')
   const reqLogs = r1.logs.filter((l) => l.event === 'request')
