@@ -22,6 +22,9 @@ export declare class Router {
     private instances;
     private rotate;
     private timers;
+    /** 后台探库的结果：undefined 还没探过；/readyz 和取路由都只读它，不在请求里同步等库 */
+    private dbOk;
+    private probing;
     private readonly config;
     private readonly store;
     private readonly log;
@@ -29,6 +32,12 @@ export declare class Router {
     listen(): Promise<number>;
     /** 建表；库没起来就每 2 秒重试，期间新用户返回 503、/readyz 不就绪 */
     private initLoop;
+    /**
+     * 探库：SELECT 1，超过 probeTimeoutMs 就算不通。库「黑洞」（连得上但不回包、或建连一直挂着）时，
+     * 不能让 /readyz 跟着等（就绪探针默认 1 秒超时，会把所有副本一起摘掉）。上一次还没结束就跳过这一轮。
+     */
+    private probeDb;
+    private setDb;
     private periodic;
     /** 容量告警：low 预警、full 升级；同一级别每分钟最多一条 */
     private checkCapacity;
@@ -36,6 +45,7 @@ export declare class Router {
     shutdown(): Promise<void>;
     private send;
     private handle;
+    /** 只读后台探库的结果，立即返回 */
     private ready;
     /** 用户 → 实例名。只有 active 的路由进缓存；库连不上时用缓存里过期的条目 */
     private resolve;

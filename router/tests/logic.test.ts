@@ -103,6 +103,9 @@ test('配置：默认值、必填项、三个已定的可配项', () => {
   assert.equal(c.pg.database, 'dsh_serve')
   // Node http 服务端：不截断长时间上传（默认 300 秒会截断，见 docs/DSH-Serve.md）
   assert.equal(c.requestTimeoutMs, 0)
+  // /readyz 只读后台探库结果：探测超时要小于 K8S 就绪探针的默认 1 秒以外的间隔，且有上限
+  assert.deepEqual([c.probeSeconds, c.probeTimeoutMs], [5, 2000])
+  assert.throws(() => loadConfig({ ...baseEnv, DSH_SERVE_ROUTER_PROBE_TIMEOUT_MS: '50' }), /PROBE_TIMEOUT_MS/)
   assert.ok(c.keepAliveTimeoutMs > 5000)
   const c2 = loadConfig({ ...baseEnv, DSH_SERVE_ROUTER_ALERT_RATIO: '0.3', DSH_SERVE_ROUTER_ACTIVE_DAYS: '7', DSH_SERVE_ROUTER_REASSIGN_INACTIVE: '1' })
   assert.deepEqual([c2.alertRatio, c2.activeDays, c2.reassignInactive], [0.3, 7, true])

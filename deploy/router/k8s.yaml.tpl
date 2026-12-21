@@ -82,7 +82,9 @@ spec:
           # 就绪：库可连，或者缓存里已经有路由（库断开时已缓存的用户还能用）
           readinessProbe:
             httpGet: {path: /readyz, port: http}
+            # /readyz 不等库、立即返回；超时放宽到 3 秒，防 CPU 被限流时误摘
             periodSeconds: 5
+            timeoutSeconds: 3
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 20

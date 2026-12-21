@@ -76,6 +76,8 @@ export function loadConfig(env, { forAdmin = false } = {}) {
         reassignInactive: bool(env, 'DSH_SERVE_ROUTER_REASSIGN_INACTIVE', false),
         seenSeconds: num(env, 'DSH_SERVE_ROUTER_SEEN_SECONDS', 3600, { min: 0 }),
         checkSeconds: num(env, 'DSH_SERVE_ROUTER_CHECK_SECONDS', 300, { min: 1 }),
+        probeSeconds: num(env, 'DSH_SERVE_ROUTER_PROBE_SECONDS', 5, { min: 1, max: 3600 }),
+        probeTimeoutMs: num(env, 'DSH_SERVE_ROUTER_PROBE_TIMEOUT_MS', 2000, { min: 100, max: 60000 }),
         retryAfterSeconds: num(env, 'DSH_SERVE_ROUTER_RETRY_AFTER', 5, { min: 1 }),
         connectTimeoutMs: num(env, 'DSH_SERVE_ROUTER_CONNECT_TIMEOUT_MS', 5000, { min: 100 }),
         requestTimeoutMs: num(env, 'DSH_SERVE_ROUTER_REQUEST_TIMEOUT_MS', 0),

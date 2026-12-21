@@ -586,7 +586,7 @@ dsh plugin --profile web add "git+ssh://git@<主机>/<账号>/<仓库>.git#<40 �
 | `X-User-Id` 重复、超过 256 字符、带控制字符 | 400 `invalid_user` |
 | 错误体 | 和 client-api 一致：`{code, message, status}` |
 | 日志 | 每个请求一行 JSON（标准输出）：用户、实例、方法、路径（不含查询串）、状态码、耗时、客户端是否中途断开。不记请求体和请求头 |
-| 健康检查 | `/healthz` 进程活着；`/readyz` 库可连，或者缓存里已有路由 |
+| 健康检查 | `/healthz` 进程活着；`/readyz` 库可连，或者缓存里已有路由。库可不可连看的是**后台探库**的结果（每 `DSH_SERVE_ROUTER_PROBE_SECONDS` 秒 `SELECT 1`，超过 `DSH_SERVE_ROUTER_PROBE_TIMEOUT_MS` 算不通），`/readyz` 本身不等库、立即返回：库「黑洞」（连得上不回包、建连一直挂着）时，同步等库会让就绪探针（K8S 默认 1 秒）超时，把所有副本一起摘掉，缓存里的用户也进不来。探到库不通时，缓存里有的用户直接用缓存，不再每个请求等满连库超时 |
 | 停止 | SIGTERM 后不再接新连接、`/readyz` 返回 503，等在途请求（含 SSE）结束，最多 `DSH_SERVE_ROUTER_SHUTDOWN_SECONDS`（默认 300，对齐常见网关的 SSE 上限） |
 
 ### 路由表
@@ -651,6 +651,8 @@ router_user_routes(
 | `DSH_SERVE_ROUTER_REASSIGN_INACTIVE` | 0 | 不活跃用户回来是否重新分配 |
 | `DSH_SERVE_ROUTER_SEEN_SECONDS` | 3600 | `last_seen_at` 每用户最多多久写一次 |
 | `DSH_SERVE_ROUTER_CHECK_SECONDS` | 300 | 定时核对容量、刷新实例列表 |
+| `DSH_SERVE_ROUTER_PROBE_SECONDS` | 5 | 后台探库的间隔，`/readyz` 只读探测结果 |
+| `DSH_SERVE_ROUTER_PROBE_TIMEOUT_MS` | 2000 | 一次探库最多等多久，超过算不通 |
 | `DSH_SERVE_ROUTER_RETRY_AFTER` | 5 | 503 时的 `Retry-After` 秒数 |
 | `DSH_SERVE_ROUTER_CONNECT_TIMEOUT_MS` | 5000 | 连实例的建连超时；只管建连，不管回答多长 |
 | `DSH_SERVE_ROUTER_REQUEST_TIMEOUT_MS` | 0 | Node `server.requestTimeout`，见下 |

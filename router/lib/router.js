@@ -32,6 +32,9 @@ export class Router {
     instances = [];
     rotate = 0;
     timers = [];
+    /** 后台探库的结果：undefined 还没探过；/readyz 和取路由都只读它，不在请求里同步等库 */
+    dbOk;
+    probing = false;
     config;
     store;
     log;
@@ -54,7 +57,9 @@ export class Router {
         const port = typeof address === 'object' && address ? address.port : this.config.port;
         this.log({ level: 'info', event: 'listening', host: this.config.host, port });
         void this.initLoop();
+        void this.probeDb();
         this.timers.push(setInterval(() => { void this.periodic(); }, this.config.checkSeconds * 1000).unref());
+        this.timers.push(setInterval(() => { void this.probeDb(); }, this.config.probeSeconds * 1000).unref());
         return port;
     }
     /** 建表；库没起来就每 2 秒重试，期间新用户返回 503、/readyz 不就绪 */
@@ -73,6 +78,33 @@ export class Router {
                 await new Promise((r) => setTimeout(r, 2000));
             }
         }
+    }
+    /**
+     * 探库：SELECT 1，超过 probeTimeoutMs 就算不通。库「黑洞」（连得上但不回包、或建连一直挂着）时，
+     * 不能让 /readyz 跟着等（就绪探针默认 1 秒超时，会把所有副本一起摘掉）。上一次还没结束就跳过这一轮。
+     */
+    async probeDb() {
+        if (this.probing || this.shuttingDown)
+            return;
+        this.probing = true;
+        let timer;
+        try {
+            const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('probe timeout')), this.config.probeTimeoutMs); });
+            await Promise.race([this.store.ping(), timeout]);
+            this.setDb(true);
+        }
+        catch (e) {
+            this.setDb(false, e);
+        }
+        finally {
+            clearTimeout(timer);
+            this.probing = false;
+        }
+    }
+    setDb(ok, e) {
+        if (ok !== this.dbOk)
+            this.log(ok ? { level: 'info', event: 'store_up' } : { level: 'warn', event: 'store_down', error: errText(e) });
+        this.dbOk = ok;
     }
     async periodic() {
         if (!this.initialized)
@@ -198,15 +230,9 @@ export class Router {
             }
         }
     }
+    /** 只读后台探库的结果，立即返回 */
     async ready(res) {
-        let db = false;
-        try {
-            await this.store.ping();
-            db = true;
-        }
-        catch {
-            db = false;
-        }
+        const db = this.dbOk === true;
         const ok = !this.shuttingDown && ((db && this.initialized) || this.cache.size > 0);
         res.writeHead(ok ? 200 : 503, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ready: ok, db, initialized: this.initialized, cached: this.cache.size, shuttingDown: this.shuttingDown }));
@@ -217,6 +243,11 @@ export class Router {
         const cached = this.cache.get(user, now);
         if (cached?.fresh) {
             this.maybeTouch(user, cached.route.seenAt, now);
+            return cached.route.instance;
+        }
+        // 后台探到库不通：有缓存就直接用，不再让每个请求等满连库超时
+        if (cached && this.dbOk === false) {
+            this.log({ level: 'warn', event: 'store_unavailable_using_cache', user, instance: cached.route.instance, error: 'probe: store down' });
             return cached.route.instance;
         }
         try {

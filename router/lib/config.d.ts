@@ -30,6 +30,10 @@ export interface RouterConfig {
     seenSeconds: number;
     /** 定时核对容量、刷新实例列表的间隔 */
     checkSeconds: number;
+    /** 后台探库的间隔；/readyz 只读探测结果 */
+    probeSeconds: number;
+    /** 一次探库最多等多久，超过算不通 */
+    probeTimeoutMs: number;
     /** 迁移中返回 503 时的 Retry-After */
     retryAfterSeconds: number;
     /** 连实例的建连超时（只管建连，不管回答多长） */

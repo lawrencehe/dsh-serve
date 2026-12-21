@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 用户路由组件的目标域题目 R01～R15：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
+ * 用户路由组件的目标域题目 R01～R17：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
  * 两个路由副本、假模型。每个实例前面有一个只记日志的转发（「实例前端」），用来判断请求落在了哪个实例、上游有没有被断开。
  *   DSH_BIN=<目标版本的 dsh> DSH_SERVE_TEST_PG_URL=postgres://… node tests/e2e/router.mjs [--keep]
  * 先在 router/ 里 npm ci（node scripts/check.mjs 会做）。没设 DSH_SERVE_TEST_PG_URL 时跳过（CI 里必须设）。
@@ -37,17 +37,22 @@ const dbUrl = new URL(pgUrl); dbUrl.pathname = '/' + database; dbUrl.username = 
 const db = new pg.Pool({ connectionString: dbUrl.href, max: 4 })
 const pgEnv = (port = Number(pgUrl.port || 5432)) => ({ DSH_SERVE_SESSION_PG_HOST: pgUrl.hostname, DSH_SERVE_SESSION_PG_PORT: String(port), DSH_SERVE_SESSION_PG_DATABASE: database, DSH_SERVE_SESSION_PG_USER: role, DSH_SERVE_SESSION_PG_PASSWORD: password })
 
-// 路由组件连库经过这个代理，可以整个断掉（R13）；dsh 实例直连，不受影响
-let pgDown = false
+// 路由组件连库经过这个代理，可以整个断掉（R13，立刻拒绝），也可以变成黑洞（R17，连得上但不回包）；dsh 实例直连，不受影响
+let pgDown = false, pgHole = false
 const links = new Set()
+const held = new Set()
 const pgProxy = net.createServer((c) => {
   if (pgDown) { c.destroy(); return }
+  if (pgHole) { held.add(c); c.on('error', () => {}); c.on('close', () => held.delete(c)); return }
   const u = net.connect(Number(pgUrl.port || 5432), pgUrl.hostname)
   for (const s of [c, u]) { links.add(s); s.on('error', () => {}); s.on('close', () => { links.delete(s); c.destroy(); u.destroy() }) }
   c.pipe(u); u.pipe(c)
 })
 const pgProxyPort = await listen(pgProxy)
 const cutPg = () => { pgDown = true; for (const s of links) s.destroy() }
+// 黑洞：已有连接停止转发（两头都收不到回包），新连接接下来但不连上游
+const holePg = () => { pgHole = true; for (const s of links) { s.unpipe(); s.pause() } }
+const unholePg = () => { pgHole = false; for (const s of [...links, ...held]) s.destroy() }
 
 // ---------- 两个 dsh 实例：各自的 DSH_HOME，共用库和工作目录（多实例部署里 /workspace 是共用的 NAS 目录） ----------
 const shared = mkdtempSync(join(tmpdir(), 'router-e2e-shared-'))
@@ -99,7 +104,7 @@ function makeRouter(name, extra = {}) {
       DSH_SERVE_CLIENT_API_KEY: KEY, DSH_SERVE_ROUTER_HOST: '127.0.0.1', DSH_SERVE_ROUTER_PORT: String(self.port),
       // dsh-9 是 dsh-1 改名以后的名字（R16）：改名前路由组件的地址表里就要有它
       DSH_SERVE_ROUTER_INSTANCE_URLS: JSON.stringify({ ...Object.fromEntries(Object.entries(fronts).map(([n, f]) => [n, 'http://127.0.0.1:' + f.port])), 'dsh-9': 'http://127.0.0.1:' + fronts['dsh-1'].port }),
-      DSH_SERVE_ROUTER_CACHE_SECONDS: String(CACHE_SECONDS), DSH_SERVE_ROUTER_SEEN_SECONDS: '1', DSH_SERVE_ROUTER_CHECK_SECONDS: '3600', DSH_SERVE_ROUTER_SHUTDOWN_SECONDS: '5',
+      DSH_SERVE_ROUTER_CACHE_SECONDS: String(CACHE_SECONDS), DSH_SERVE_ROUTER_SEEN_SECONDS: '1', DSH_SERVE_ROUTER_CHECK_SECONDS: '3600', DSH_SERVE_ROUTER_SHUTDOWN_SECONDS: '5', DSH_SERVE_ROUTER_PROBE_SECONDS: '1',
       ...extra,
     }
     self.child = spawn(process.execPath, [join(ROOT, 'router/lib/server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -335,6 +340,29 @@ try {
   pgDown = false
   const recovered = await until(async () => { const r = await ask(r1, 'u-dbdown', '第1问：库恢复了'); return r.status === 200 && r }, 20000, '库恢复后新用户能分配')
   check('R13 库恢复后新用户正常分配', recovered.status === 200 && !!(await routeOf('u-dbdown')))
+
+  section('R17 路由表所在的库变成黑洞（连得上但不回包）')
+  await ask(r1, 'u4', '第4问：黑洞前进缓存', a4.id)
+  holePg()
+  await sleep(Math.max(CACHE_SECONDS * 1000, 4000))   // 缓存过期，后台探库也该探到了
+  const readyTimes = []
+  let readyAll = true
+  for (let i = 0; i < 3; i += 1) {
+    const t0 = Date.now()
+    const r = await fetch(r1.base + '/readyz', { signal: AbortSignal.timeout(5000) }).catch((e) => ({ status: 'error ' + e.message }))
+    readyTimes.push(Date.now() - t0)
+    if (r.status !== 200) readyAll = false
+  }
+  check('R17 库黑洞时 /readyz 不等库、1 秒内返回（就绪探针默认 1 秒超时）', readyTimes.every((ms) => ms < 1000), readyTimes.join(' / ') + ' ms')
+  check('R17 库黑洞时有缓存的副本仍报就绪，不会被摘掉', readyAll)
+  const t17 = Date.now()
+  const hole = await ask(r1, 'u4', '第5问：库成了黑洞', a4.id)
+  const ms17 = Date.now() - t17
+  check('R17 库黑洞时已缓存的用户照常转发', hole.status === 200 && hole.answer.includes('看到5个提问'), hole.status + ' ' + (hole.answer || JSON.stringify(hole.body)))
+  check('R17 已缓存的用户不等连库超时（3 秒）', ms17 < 2500, ms17 + ' ms')
+  unholePg()
+  const back17 = await until(async () => { const r = await ask(r1, 'u-hole', '第1问：黑洞过去了'); return r.status === 200 && r }, 20000, '黑洞过去后新用户能分配')
+  check('R17 黑洞过去后新用户正常分配', back17.status === 200 && !!(await routeOf('u-hole')))
 
   section('R14 容量预警和满了照分')
   const loads = (await route(['list'])).json.instances
