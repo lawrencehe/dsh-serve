@@ -1,7 +1,7 @@
-# tests/ 下 shell 脚本共用：加载环境（和 deploy/ 同一份），外加压测 / NAS 测试都要用的几个函数。
+# deploy/acceptance/ 下 shell 脚本共用：加载环境（和 deploy/ 同一份），外加压测 / NAS 测试都要用的几个函数。
 #   HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; . "$HERE/../lib/common.sh"
-# shellcheck source=../../deploy/lib/env.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../deploy/lib" && pwd)/env.sh"
+# shellcheck source=../../lib/env.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/env.sh"
 
 # 被测 dsh 用的镜像：和线上同一个，现查
 live_image() { K get deploy "$DSH_SERVE_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}'; }

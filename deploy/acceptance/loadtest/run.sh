@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dsh 单容器压测。用假模型，不碰线上 dsh 容器（只从它读一份插件目录）。先看 tests/README.md「压测」。
+# dsh 单容器压测。用假模型，不碰线上 dsh 容器（只从它读一份插件目录）。先看 deploy/acceptance/README.md「压测」。
 #   run.sh driver                      起假模型 + 发压端
 #   run.sh dsh <CPU> <内存> <堆MB>      （重）建被测 Pod，如 run.sh dsh 1 1Gi 700
 #   run.sh conc <并发列表> <每档秒数>     并发档

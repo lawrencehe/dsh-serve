@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // DSH Serve 整体回归：业务网关 → dsh → PG / 对象存储 / NAS 的平台检查，外加业务方自己写的行为题。全过退出码 0，有失败 1，环境不通 2。
-//   node tests/regression/run.mjs                  平台检查 + core 档行为题
-//   node tests/regression/run.mjs --full           加上 full 档行为题
-//   node tests/regression/run.mjs --only P,U01     按编号前缀挑；--repeat 3 每道行为题跑 3 遍，有一遍不过就算不过
-//   node tests/regression/run.mjs --list           只列行为题（加 --full 列全部），不连任何系统
+//   node deploy/acceptance/regression/run.mjs                  平台检查 + core 档行为题
+//   node deploy/acceptance/regression/run.mjs --full           加上 full 档行为题
+//   node deploy/acceptance/regression/run.mjs --only P,U01     按编号前缀挑；--repeat 3 每道行为题跑 3 遍，有一遍不过就算不过
+//   node deploy/acceptance/regression/run.mjs --list           只列行为题（加 --full 列全部），不连任何系统
 // 在运维机上跑，要 kubectl、psql，读环境文件和密钥文件（库口令）。
 // 影响：调真实模型；用两个测试用户建会话，结束时删除（PG 留聊天内容行，桶里留 1 个很小的附件）；不重启、不改别人的数据。
-// 行为题：同目录 cases.jsonl（没有就只跑平台检查），格式见 cases.example.jsonl 和 tests/README.md；换文件用 DSH_SERVE_REGRESSION_CASES。
+// 行为题：同目录 cases.jsonl（没有就只跑平台检查），格式见 cases.example.jsonl 和 deploy/acceptance/README.md；换文件用 DSH_SERVE_REGRESSION_CASES。
 // 可选环境变量：OUT 结果目录（默认同目录 out/），CONC 并发（默认 4），
 //   DSH_SERVE_REGRESSION_ALLOWED_TOOLS  行为题里允许出现的工具名（正则）；面客会话不该拿到 shell / 读写文件的工具。不设就不检查
 //   DSH_SERVE_REGRESSION_LEAK           回答正文里不许出现的内部标记（正则），默认见下

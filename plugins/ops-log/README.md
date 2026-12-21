@@ -32,7 +32,7 @@
 
 **上传失败时 `request` 记录里仍是 HTTP 200**（错误在返回内容里），查上传问题要看附件目录有没有新文件。
 
-谁在用这些日志：`deploy/restart-dsh`（重启前看最近有没有人提问）、`tests/regression` 的 D02（插件失败、预设不可用）和 L01（日志里没有密钥）。
+谁在用这些日志：`deploy/restart-dsh`（重启前看最近有没有人提问）、`deploy/acceptance/regression` 的 D02（插件失败、预设不可用）和 L01（日志里没有密钥）。
 
 ## 常用查询
 

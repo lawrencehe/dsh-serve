@@ -65,7 +65,7 @@ kubectl -n <命名空间> rollout restart deploy/<登录代理名> deploy/<dsh �
 | 业务网关经 Service 调 `/v1/parameters`（带 key） | 200 |
 | 密码错 / 账号不存在 / 篡改 Cookie / 删除账号后旧 Cookie / 连续失败 | 401 / 401 / 401 / 401 / 429；`next=//外站` 被改成 `/` |
 
-前两项 `tests/regression` 的 A01 会自动查。
+前两项 `deploy/acceptance/regression` 的 A01 会自动查。
 
 ## 限制
 

@@ -33,3 +33,5 @@ jobs:
           bash scripts/smoke-install.sh
       - name: 会话存 PG 端到端
         run: DSH_BIN=$(command -v dsh) node plugins/session-postgres/scripts/e2e.mjs
+      - name: 目标域题目（client-api、proxy-auth、ops-log）
+        run: DSH_BIN=$(command -v dsh) node tests/e2e/run.mjs

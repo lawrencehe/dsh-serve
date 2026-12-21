@@ -42,8 +42,8 @@ kubectl apply -f deploy/out/ingress.yaml            # 再给域名加一条指�
 # 6. 装插件（见下文「插件」），登记初始版本
 deploy/plugin-release.sh adopt
 
-# 7. 检查（见 tests/README.md）
-kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < tests/selftest/upload-selftest.mjs
+# 7. 检查（见 deploy/acceptance/README.md）
+kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
 ```
 
 所有脚本开头都 source 同一份环境文件（`lib/env.sh`）：默认 `deploy/env`，换别的用 `DSH_SERVE_ENV=<路径>`；密钥文件默认是环境文件同目录的 `secrets.env`，换别的用 `DSH_SERVE_SECRETS_ENV=<路径>`。一个仓库管多套环境时，每套一份环境文件。
@@ -59,7 +59,7 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 1. **挂没挂**：数据目录（`DSH_HOME`）、用户主目录、工作目录都在 NAS 上；没列进 `volumeMounts` 的路径重启即清空。程序目录（`/opt/dsh`）不要挂，会盖住镜像里的新版本。
 2. **归谁**：这几个目录的属主是运行用户（uid 1000）。subPath 目录默认属主是 root，`fsGroup` 只改属组，而且 NAS 卷根本不应用 `fsGroup`；属主只靠启动前步骤 `own-dsh-home`，新增挂载要同时加进它。属主不对时 dsh 存附件前的 `chmod 700` 报 `EPERM`，图片和文件全部上传失败，而且 **HTTP 仍是 200**（错误在返回内容里），要看 `$DSH_HOME/attachments/` 有没有新文件。
 3. **重建前**：看用户主目录、`/tmp` 里有没有用户的文件，看最近有没有人在对话，并提前告知。
-4. **重建后**：插件 0 失败还不够，再跑 `tests/selftest/upload-selftest.mjs`，并确认工作区目录还在。
+4. **重建后**：插件 0 失败还不够，再跑 `deploy/acceptance/selftest/upload-selftest.mjs`，并确认工作区目录还在。
 5. **改完当天把环境文件和模板同步出去**：别人用旧的发布，会把线上的修复覆盖掉。尤其是 `DSH_SERVE_SESSION_PG_HOST`、`DSH_SERVE_ATTACHMENT_OSS_BUCKET` 这两个总开关和 `DSH_SERVE_RELEASE`。
 6. **节点磁盘**：镜像约 1.2 GB（加回可选包约 1.6 GB）。换更大的镜像前先算节点磁盘余量，离驱逐阈值要有富余。
 
@@ -141,7 +141,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 | `<子目录>/shared/home` | 用户主目录 | |
 
 - 其他路径都在容器磁盘上，重启即清空。
-- **NAS 断网时整个服务没有响应**，恢复后自动继续（`tests/nas-e2e/cut.sh` 可以复现）。
+- **NAS 断网时整个服务没有响应**，恢复后自动继续（`deploy/acceptance/nas-e2e/cut.sh` 可以复现）。
 - 单副本 + `Recreate`：进程内状态和实例目录只能有一个写者；NAS 用了 `nolock`，文件锁只在本节点有效，不要让两个 Pod 写同一个文件。
 - 投影缓存放在实例目录里而不是临时盘：放临时盘的话 Pod 一重建，工作台旧会话的标题和统计全丢。
 - 首次部署不用手工建目录：`own-dsh-home` 会建好版本目录并改属主。它以 root 身份在 NAS 上 `chown`，要求 NAS 没有开 root squash。
@@ -161,7 +161,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 - 在库里删会话不要直接删行：运行中的 dsh 察觉不到，要重启才消失。用标记删除并更新 `rev`。
 - 已有文件会话要搬进 PG：临时加环境变量 `DSH_SERVE_SESSION_PG_IMPORT=1` 启动一次（只读旧文件，可重复），搬完去掉。
 - 排错看 NAS 上的运维日志 `$DSH_HOME/logs/ops-<日期>.jsonl`（插件 ops-log）：插件日志（含导入结果、连不上库的告警）只写在这里，`kubectl logs` 里没有。
-- 改了相关配置或升级之后跑 `node tests/selftest/session-pg-selftest.mjs --restart`（会重启一次 dsh 容器）。
+- 改了相关配置或升级之后跑 `node deploy/acceptance/selftest/session-pg-selftest.mjs --restart`（会重启一次 dsh 容器）。
 
 ## 附件存对象存储
 
@@ -170,7 +170,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 - 开关是 `DSH_SERVE_ATTACHMENT_OSS_BUCKET`：去掉并重启即退回只存 NAS，所以同样**不要用旧清单发布**。`_REGION`、`_ENDPOINT`、`_PUBLIC_ENDPOINT` 都必填：服务端走 `_ENDPOINT`（尽量内网），给浏览器的签名地址用 `_PUBLIC_ENDPOINT`。
 - 密钥在 Secret `<Deployment 名>-attachment-oss`。**只给这一个桶的读写权限**：能用 dsh 终端的人可以从 `/proc/<pid>/environ` 读到容器环境变量（dsh 只在起子进程时滤掉它们），库口令、桶密钥、接口 key 都在其中。账号开给更多人之前重新评估。
 - 已有本地附件要搬进桶：临时加 `DSH_SERVE_ATTACHMENT_OSS_IMPORT=1` 启动一次，搬完去掉。
-- 自测：`tests/selftest/attachment-oss-selftest.mjs`。
+- 自测：`deploy/acceptance/selftest/attachment-oss-selftest.mjs`。
 
 ## 插件
 
@@ -264,7 +264,7 @@ dsh 上游的 `SAFETY.md` 写明它未经安全审计，会执行模型生成的
 
 - 公网先过账号密码登录代理，**默认没有来源 IP 限制**（`ingress.yaml.tpl` 里有按来源 IP 放行的模板）；账号、登录 Cookie 都等于操作权限（含 shell），不要贴到群里，成员离开当天删账号。
 - 所有登录账号都是 dsh owner：看得到全部会话、能用 shell、能读到容器环境变量里的密钥。工作台只开给研发和运维，终端用户走业务网关 → client-api。
-- 经 client-api 进来的会话能用哪些工具，由入口 preset 决定；面客的 preset 不要带 shell / 读写文件的工具（`tests/regression` 的行为题可以检查）。
+- 经 client-api 进来的会话能用哪些工具，由入口 preset 决定；面客的 preset 不要带 shell / 读写文件的工具（`deploy/acceptance/regression` 的行为题可以检查）。
 - 不挂 ServiceAccount token；非 root、去掉全部 capabilities（只有改属主的启动前步骤带 `CHOWN`）。
 - 模型密钥不放进镜像，用 K8S Secret 注入。Pod 网络能访问内网资源：没确认过不要往容器里配业务库口令。
 - 防伪造登录身份靠信任头的值保密；要在网络层隔离还得开 NetworkPolicy（有的集群网络插件默认关着，开启是集群级改动）。

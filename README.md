@@ -15,7 +15,8 @@
 | `plugins/proxy-auth` | 让 dsh 信任前置的账号密码登录代理 |
 | `plugins/ops-log` | 运维日志落盘 |
 | `deploy/` | 镜像、K8S 清单模板、NAS、登录代理、插件版本脚本 |
-| `tests/` | 部署自测、压测、NAS 测试、平台回归 |
+| `tests/` | 服务化插件的目标域题目（真实 dsh + 假模型，进 CI） |
+| `deploy/acceptance/` | 装到具体项目之后的验收脚本，参考实现，未验证 |
 | `scripts/` | 仓库统一检查、安装冒烟（业务插件仓库可直接复用） |
 
 ```bash

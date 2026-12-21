@@ -7,6 +7,7 @@
 - **文档跟着改，同一次提交**：设计、接口、配置项、环境变量、故障表现、步骤有变化的，改 `docs/DSH-Serve.md` 对应章节和该插件的 `README.md`。架构和设计只在 `docs/DSH-Serve.md` 写全，别处链接过去。
 - **新增插件**：放 `plugins/<目录>`，包名 `@dsh-serve/dsh-plugin-<目录>`，插件 id `dsh-serve-<目录>`，环境变量前缀 `DSH_SERVE_`；加进 `package.json` 的 `dshServe.installOrder`、根 `README.md` 的目录表和 `docs/DSH-Serve.md` 第三节。`plugins/` 下的统称「服务化插件」。
 - **改完跑检查**：`npm ci && node scripts/check.mjs`（连库用例要 `DSH_SERVE_TEST_PG_URL`）；动了安装或配置再跑 `DSH_BIN=$(command -v dsh) bash scripts/smoke-install.sh`。TypeScript 插件的 `lib/` 是提交进仓库的构建产物，改 `src/` 后要重新构建。
+- **本仓库的测试集是「目标域题目」**：每个插件有没有把它该做的事做对，用真实 dsh + 假模型跑，清单在 `tests/README.md`。新增或改了功能要补对应的题目并进 CI。装到具体项目之后的验收题目不放这里，放各项目自己的仓库（`deploy/acceptance/` 只是参考实现）。
 - **不为了让测试通过而改测试**；修问题的同时加回归用例，先在旧代码上红、修复后绿。
 - **行为有变化就升版本号**，并在提交说明里写清对已部署项目的影响（新增必填配置、改了默认值、改了事件或请求头的名字）。
 

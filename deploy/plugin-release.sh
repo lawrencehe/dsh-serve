@@ -117,7 +117,7 @@ new)
   echo "检查：配置能展开、插件齐全、能启动"
   in_pod sh -c 'cd /tmp; dsh --profile web --dump-config > /tmp/out 2>&1 || { tail -c 3000 /tmp/out; exit 1; }' </dev/null
   in_pod node -e 'const fs=require("fs"),w=process.argv[1],p=JSON.parse(fs.readFileSync(w+"/package.json"));const miss=Object.keys(p.dependencies).filter(d=>!fs.existsSync(w+"/node_modules/"+d+"/package.json"));if(miss.length){console.error("缺插件",miss);process.exit(1)}' "$WEB" </dev/null
-  in_pod node --input-type=module - nas 1 < "$DSH_SERVE_ROOT/tests/loadtest/startup.mjs"
+  in_pod node --input-type=module - nas 1 < "$DSH_SERVE_ROOT/deploy/acceptance/loadtest/startup.mjs"
   in_pod node -e 'const fs=require("fs"),[w,v,from,hash,by]=process.argv.slice(1),p=JSON.parse(fs.readFileSync(w+"/package.json"));const plugins=Object.fromEntries(Object.entries(p.dependencies).map(([k,s])=>[k.replace(/^@[^/]+\/dsh-plugin-/,""),(s.match(/#([0-9a-f]{7})/)||[,s])[1]]));fs.writeFileSync("/nas/"+v+"/release.json",JSON.stringify({from,fromFingerprint:hash,createdAt:new Date().toISOString(),by,plugins},null,1));fs.writeFileSync("/nas/"+v+"/.complete","")' "$WEB" "$V" "$FROM" "$HASH" "$(git config user.name || whoami)" </dev/null
   echo "已建好：$V"; echo "切换：$0 switch $V" ;;
 switch)

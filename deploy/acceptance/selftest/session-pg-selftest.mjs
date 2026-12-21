@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 会话存 PG 的线上自测：证明 dsh 的聊天内容和会话列表是从 PG 读的，不是从磁盘或内存读的。全过退出码 0。
-//   node tests/selftest/session-pg-selftest.mjs --restart
+//   node deploy/acceptance/selftest/session-pg-selftest.mjs --restart
 // 在运维机上跑，要 kubectl、psql，读环境文件和密钥文件（库口令）。会调真实模型。
 // 会重启一次 dsh 容器（工作台和接口中断约 1 分钟），所以必须带 --restart；最近 5 分钟有别人在对话就不重启、直接退出。
 // 什么时候跑：升级 dsh、升级 session-postgres / client-api、改部署清单的 DSH_SERVE_SESSION_PG_* 之后。

@@ -37,4 +37,4 @@ kubectl -n <命名空间> rollout restart deploy/<Deployment 名>
 | 集群内直连 dsh Service，不带头 / 带错的头 | 401 / 401 |
 | 经登录代理登录后打开工作台、`/api/remote.mux` WebSocket | 200、101 |
 
-`tests/selftest/upload-selftest.mjs` 等在容器里跑的自测也是靠这个头过鉴权的，它们能跑通就说明插件在生效。
+`deploy/acceptance/selftest/upload-selftest.mjs` 等在容器里跑的自测也是靠这个头过鉴权的，它们能跑通就说明插件在生效。
