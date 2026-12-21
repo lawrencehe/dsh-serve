@@ -33,7 +33,8 @@ bad=$(for t in "${TPLS[@]}"; do for v in $(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\
 
 for t in "${TPLS[@]}"; do
   dst="$OUT/${t#./}"; dst="${dst%.tpl}"; mkdir -p "$(dirname "$dst")"
-  vars=$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$HERE/$t" | sort -u | tr '\n' ' ')
+  # 没有 ${DSH_SERVE_*} 的模板（如 acceptance/ 下用 __X__ 占位、由各自脚本替换的）grep 不命中，不能让 pipefail 把整个脚本停掉
+  vars=$({ grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$HERE/$t" || true; } | sort -u | tr '\n' ' ')
   envsubst "$vars" < "$HERE/$t" > "$dst.tmp"
   if grep -nE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$dst.tmp" >&2; then rm -f "$dst.tmp"; die "$t 渲染后还有没替换的占位"; fi
   mv "$dst.tmp" "$dst"; echo "$dst"
