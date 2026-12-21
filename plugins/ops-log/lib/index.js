@@ -13,7 +13,7 @@
  * 只读观察，不改 dsh 的任何行为；自身出错只写 stderr，不影响 dsh。
  */
 import { appendFile, mkdir, readdir, unlink, readFile, writeFile } from 'node:fs/promises'
-import { readFileSync, readdirSync, watch } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, watch } from 'node:fs'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { join } from 'node:path'
 import { hostname } from 'node:os'
@@ -253,6 +253,11 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     disposed = true
-    rec('boot', 'stop', { uptimeSec: Math.round(process.uptime()) })
+    // 停止记录同步写：进程马上要退出，排在异步队列里的写入来不及落盘就丢了
+    const ts = Date.now()
+    try {
+      mkdirSync(dir, { recursive: true })
+      appendFileSync(join(dir, 'ops-' + sgtDay(ts) + '.jsonl'), JSON.stringify({ ts: new Date(ts).toISOString(), source: 'boot', event: 'stop', pod, uptimeSec: Math.round(process.uptime()) }) + '\n', { mode: 0o640 })
+    } catch (e) { console.error('ops-log: stop record', e?.message) }
   }, 'ops-log: stop record')
 }
