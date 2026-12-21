@@ -1,0 +1,183 @@
+#!/usr/bin/env node
+/**
+ * 路由表管理（deploy/router/route.sh 调它）。连库参数和路由组件同一组环境变量。
+ *   list                                   列出实例：状态、容量、活跃人数、登记人数，以及容量预警
+ *   add <实例> [--capacity N] [--state S]  登记实例（默认 open、容量 DSH_SERVE_ROUTER_DEFAULT_CAPACITY）
+ *   open | close | drain <实例>            开关实例：open 接新用户，closed 不接新用户，draining 正在清空
+ *   capacity <实例> <N>                    改容量
+ *   remove <实例>                          删登记（上面还有用户时拒绝）
+ *   where <用户>                           查用户在哪个实例
+ *   move <用户> <实例> [--drain 秒]        迁移用户：置 moving → 等缓存过期加 --drain 秒 → 改实例、置回 active
+ *   cancel-move <用户>                     迁移中途放弃：置回 active，实例不变
+ *   backfill <实例>                        把 client_api_conversations 里已有、还没有路由的用户全部登记到该实例
+ * 加 --json 输出 JSON（给脚本用）。
+ */
+import { loadConfig } from "./config.js";
+import { capacityStatus, INSTANCE_STATES } from "./logic.js";
+import { RouteStore } from "./store.js";
+const argv = process.argv.slice(2);
+const flags = new Map();
+const args = [];
+for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--json')
+        flags.set('json', '1');
+    else if (a.startsWith('--')) {
+        flags.set(a.slice(2), argv[i + 1] ?? '');
+        i += 1;
+    }
+    else
+        args.push(a);
+}
+const json = flags.has('json');
+const [command, ...rest] = args;
+const out = (human, data) => { console.log(json ? JSON.stringify(data) : human); };
+const fail = (message, code = 1) => { console.error(message); process.exit(code); };
+const positiveInt = (raw, what) => {
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n <= 0)
+        fail(what + ' 应为正整数：' + raw);
+    return n;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+if (!command || command === 'help' || command === '--help') {
+    console.log('用法：route.sh <list|add|open|close|drain|capacity|remove|where|move|cancel-move|backfill> …（见 deploy/router/README.md）');
+    process.exit(command ? 0 : 1);
+}
+const config = (() => {
+    try {
+        return loadConfig(process.env, { forAdmin: true });
+    }
+    catch (e) {
+        return fail(e instanceof Error ? e.message : String(e), 2);
+    }
+})();
+const store = new RouteStore(config.pg, { applicationName: 'dsh-serve-router-admin', max: 2 });
+async function main() {
+    await store.init();
+    const need = (n, usage) => { if (rest.length < n)
+        fail('用法：route.sh ' + usage); };
+    switch (command) {
+        case 'list': {
+            const loads = await store.loads(config.activeDays);
+            const status = capacityStatus(loads, config.alertRatio);
+            const lines = ['实例            状态      容量  活跃  登记', ...loads.map((l) => l.instance.padEnd(16) + l.state.padEnd(9) + String(l.capacity).padStart(5) + String(l.active).padStart(6) + String(l.total).padStart(6))];
+            const note = { ok: '正常', low: '预警：剩余名额低于总容量的 ' + Math.round(config.alertRatio * 100) + '%，该加实例了', full: '已满：新用户仍会分配，但实例已超容量，立即加实例', none: '没有 open 实例：新用户会被拒绝（503）' }[status.level];
+            lines.push('', `open 实例合计：容量 ${status.capacity}，活跃 ${status.active}（最近 ${config.activeDays} 天），剩余 ${status.remaining}。${note}`);
+            out(lines.join('\n'), { instances: loads, status, activeDays: config.activeDays, alertRatio: config.alertRatio });
+            return;
+        }
+        case 'add': {
+            need(1, 'add <实例> [--capacity N] [--state open|closed|draining]');
+            const capacity = flags.has('capacity') ? positiveInt(flags.get('capacity'), '--capacity') : config.defaultCapacity;
+            const state = (flags.get('state') || 'open');
+            const added = await store.addInstance(rest[0], capacity, state);
+            if (!added)
+                fail('实例已登记：' + rest[0]);
+            out(`已登记 ${rest[0]}（${state}，容量 ${capacity}）`, { instance: rest[0], state, capacity });
+            return;
+        }
+        case 'open':
+        case 'close':
+        case 'drain': {
+            need(1, command + ' <实例>');
+            const state = command === 'open' ? 'open' : command === 'close' ? 'closed' : 'draining';
+            if (!INSTANCE_STATES.includes(state))
+                fail('状态不合法');
+            if (!await store.setState(rest[0], state))
+                fail('没有这个实例：' + rest[0] + '（先 add）');
+            out(`${rest[0]} → ${state}`, { instance: rest[0], state });
+            return;
+        }
+        case 'capacity': {
+            need(2, 'capacity <实例> <N>');
+            const n = positiveInt(rest[1], '容量');
+            if (!await store.setCapacity(rest[0], n))
+                fail('没有这个实例：' + rest[0]);
+            out(`${rest[0]} 容量 → ${n}`, { instance: rest[0], capacity: n });
+            return;
+        }
+        case 'remove': {
+            need(1, 'remove <实例>');
+            const r = await store.removeInstance(rest[0]);
+            if (r === 'has-users')
+                fail(rest[0] + ' 上还有用户，先把用户迁走');
+            if (r === 'missing')
+                fail('没有这个实例：' + rest[0]);
+            out('已删除登记 ' + rest[0], { instance: rest[0], removed: true });
+            return;
+        }
+        case 'where': {
+            need(1, 'where <用户>');
+            const route = await store.lookup(rest[0]);
+            if (!route) {
+                out(rest[0] + ' 还没有分配实例', { user: rest[0], route: null });
+                return;
+            }
+            out(`${route.user} → ${route.instance}（${route.state}，最近一次请求 ${new Date(route.lastSeenAt).toISOString()}，分配于 ${new Date(route.assignedAt).toISOString()}）`, { user: rest[0], route });
+            return;
+        }
+        case 'move': {
+            need(2, 'move <用户> <实例> [--drain 秒]');
+            const [user, target] = rest;
+            const instances = await store.instances();
+            if (!instances.some((i) => i.instance === target))
+                fail('目标实例没有登记：' + target);
+            const before = await store.lookup(user);
+            if (!before)
+                fail(user + ' 还没有分配实例，不用迁移');
+            if (before.instance === target && before.state === 'active') {
+                out(user + ' 已经在 ' + target, { user, from: target, to: target, moved: false });
+                return;
+            }
+            // 网关 SSE 上限一般 300 秒：默认等这么久，让原实例上的回答答完
+            const drain = flags.has('drain') ? Number(flags.get('drain')) : 300;
+            if (!Number.isFinite(drain) || drain < 0)
+                fail('--drain 应为不小于 0 的秒数');
+            await store.beginMove(user);
+            const waitMs = (config.cacheSeconds + drain) * 1000;
+            if (!json)
+                console.log(`${user}：${before.instance} → ${target}，已置为 moving（期间该用户的请求返回 503），等 ${config.cacheSeconds + drain} 秒（缓存 ${config.cacheSeconds} + 回答收尾 ${drain}）…`);
+            let interrupted = false;
+            const onSignal = () => { interrupted = true; };
+            process.once('SIGINT', onSignal);
+            process.once('SIGTERM', onSignal);
+            const end = Date.now() + waitMs;
+            while (Date.now() < end && !interrupted)
+                await sleep(Math.min(200, end - Date.now()));
+            if (interrupted) {
+                await store.cancelMove(user);
+                fail('中途中断：已置回 active，仍在 ' + before.instance);
+            }
+            await store.finishMove(user, target);
+            out(`${user} 已迁到 ${target}`, { user, from: before.instance, to: target, moved: true });
+            return;
+        }
+        case 'cancel-move': {
+            need(1, 'cancel-move <用户>');
+            await store.cancelMove(rest[0]);
+            out(rest[0] + ' 已置回 active', { user: rest[0] });
+            return;
+        }
+        case 'backfill': {
+            need(1, 'backfill <实例>');
+            if (!(await store.instances()).some((i) => i.instance === rest[0]))
+                fail('实例没有登记：' + rest[0] + '（先 add）');
+            const r = await store.backfill(rest[0]);
+            out(`回填到 ${rest[0]}：新登记 ${r.added} 个用户，已有路由跳过 ${r.skipped} 个`, { instance: rest[0], ...r });
+            return;
+        }
+        default:
+            fail('不认识的命令：' + command);
+    }
+}
+try {
+    await main();
+}
+catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exitCode = 1;
+}
+finally {
+    await store.close();
+}

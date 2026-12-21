@@ -8,7 +8,7 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # session-postgres 的测试库；口令只在 CI 里用
+    # session-postgres 和用户路由的测试库；口令只在 CI 里用
     services:
       postgres:
         image: postgres:18
@@ -33,5 +33,5 @@ jobs:
           bash scripts/smoke-install.sh
       - name: 会话存 PG 端到端
         run: DSH_BIN=$(command -v dsh) node plugins/session-postgres/scripts/e2e.mjs
-      - name: 目标域题目（client-api、proxy-auth、ops-log）
+      - name: 目标域题目（client-api、proxy-auth、ops-log、router）
         run: DSH_BIN=$(command -v dsh) node tests/e2e/run.mjs

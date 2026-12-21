@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 仓库统一检查：插件规范 + 打包内容 + 单元测试。每次提交前跑，CI 也跑同一个脚本。
+// 仓库统一检查：插件规范 + 打包内容 + 单元测试（含用户路由组件 router/）。每次提交前跑，CI 也跑同一个脚本。
 //   node scripts/check.mjs                 全部检查
 //   node scripts/check.mjs --skip-python   不跑 Python 测试（本机没装 requirements 时）
 // 环境变量 PYTHON 指定跑 Python 测试的解释器（默认 python3）。
@@ -158,9 +158,16 @@ for (const dir of dirs) {
   }
 }
 
+// 7. 用户路由组件（router/，独立服务，不是插件）：类型检查 + 单元测试 + 构建 + lib/ 一致性
+const routerDir = join(root, 'router')
+if (existsSync(join(routerDir, 'package.json'))) {
+  if (!existsSync(join(routerDir, 'node_modules'))) run('router', 'npm', ['ci', '--no-audit', '--no-fund', '--ignore-scripts'], routerDir)
+  run('router', 'npm', ['run', 'check'], routerDir)
+}
+
 if (errors.length) {
   console.error('\n检查未通过（' + errors.length + ' 项）：')
   for (const e of errors) console.error('  - ' + e)
   process.exit(1)
 }
-console.log('\n检查通过：' + dirs.length + ' 个插件（' + dirs.join('、') + '），目标 dsh ' + dshVersion + '，安装顺序 ' + installOrder.join(' → '))
+console.log('\n检查通过：' + dirs.length + ' 个插件（' + dirs.join('、') + '）' + (existsSync(join(routerDir, 'package.json')) ? '和路由组件' : '') + '，目标 dsh ' + dshVersion + '，安装顺序 ' + installOrder.join(' → '))
