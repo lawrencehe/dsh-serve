@@ -26,7 +26,7 @@
 
 ## 安装
 
-平台插件里它排在 `session-postgres`、`attachment-oss` 之后；业务的入口插件要先于它装好（运行时要用入口 preset）：
+服务化插件里它排在 `session-postgres`、`attachment-oss` 之后；业务的入口插件要先于它装好（运行时要用入口 preset）：
 
 ```bash
 dsh plugin --profile <profile> add "git+ssh://git@github.com/<账号>/dsh-serve.git#<提交号>&path:/plugins/client-api"

@@ -50,7 +50,7 @@ export function apply(ctx, config = {}) {
   const entryOf = (fiber) => entries().find(e => e.fiber === fiber)
   const errOf = (fiber) => { const e = fiber?._error; return e ? clip(redact(String(e.stack || e.message || e)), 4096) : undefined }
   const sha = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16)
-  // 启动记录里列出这些 scope 下已装的包和版本（平台插件和业务插件各一个 scope）
+  // 启动记录里列出这些 scope 下已装的包和版本（服务化插件和业务插件各一个 scope）
   const packageScopes = Array.isArray(config.packageScopes) && config.packageScopes.length ? config.packageScopes : ['@dsh-serve']
   function installedPackages() {
     const out = {}

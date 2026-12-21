@@ -59,6 +59,8 @@ dsh（DeepSeek Harness）是一个开源的 agent 运行时：agent loop、工�
 
 命名约定：包名 `@dsh-serve/dsh-plugin-<目录>`，插件 id `dsh-serve-<目录>`，环境变量前缀 `DSH_SERVE_`。
 
+叫法：本仓库 `plugins/` 下的插件统称**服务化插件**（按归属算，以后新增的也是）；各项目自己的入口和业务能力统称**业务插件**。
+
 ## 四、必须先知道的约束
 
 这些来自 dsh 本身，换任何项目都一样。后面每一项设计都是围着它们做的。
@@ -72,7 +74,7 @@ dsh（DeepSeek Harness）是一个开源的 agent 运行时：agent loop、工�
 7. **装包就是上线**：新装、卸载插件会在运行中的 dsh 里立刻生效；**已装的包换版本不会热加载，要重启**。由入口 preset 加载的模块 dsh 的热更新管不到，不重启会新旧代码混用。新版本依赖的环境变量、目录、凭据要先备好再装。
 8. **业务插件缺配置也必须能加载**：一个插件加载时抛错，会让入口 preset 整个不可用，所有新会话报错。缺配置应该在调用工具时返回「未配置」。
 9. **NFS 上文件锁不可靠**：dsh 自带的会话文件靠 `flock` 防双写，NAS（NFS、`nolock`）上跨节点拦不住。所以**会话必须先进 PG，才能让多个容器挂同一个 NAS**。
-10. **跟版本是长期成本**：会话格式和插件接口未稳定。平台插件的 `engines.dsh` 都锁了上限，升级 dsh 前先在测试环境过一遍第十二节。
+10. **跟版本是长期成本**：会话格式和插件接口未稳定。服务化插件的 `engines.dsh` 都锁了上限，升级 dsh 前先在测试环境过一遍第十二节。
 11. **dsh 会执行模型生成的命令**，上游声明未经安全审计。容器里没有 dsh 的系统沙箱后端时 shell 工具默认拒绝执行；不要为了方便把它打开给面客会话。
 
 ## 五、容器化部署
@@ -443,7 +445,7 @@ dsh 自己的日志只在进程内存里留 1000 条，不输出到容器日志�
 ## 十二、升级 dsh 的检查表
 
 1. 读上游变更，核对会话格式版本有没有变；变了先补格式迁移，否则旧会话打不开。
-2. 平台插件对新版本跑类型检查、单元测试；从新 tag 重拷上游契约测试再跑。
+2. 服务化插件对新版本跑类型检查、单元测试；从新 tag 重拷上游契约测试再跑。
 3. 改 `package.json` 的 `dshServe.dshVersion` 和各插件的 `engines.dsh`，跑统一检查和安装冒烟。
 4. 备份：除 pnpm 仓库外的整个数据目录打包；PG 做一次备份。
 5. dsh 只在**安装时**检查插件的 `engines.dsh`，已装的旧范围插件照常加载，所以可以先换镜像、再更新插件。
@@ -549,7 +551,7 @@ dsh plugin --profile web add "git+ssh://git@<主机>/<账号>/<仓库>.git#<40 �
 3. **填参数**：复制 `deploy/env.example` 和 `deploy/secrets.env.example`，填命名空间、名字、域名、镜像、NAS、PG、对象存储和各个密钥。`deploy/render.sh` 渲染清单（缺变量会报错，不会渲染出空值）。
 4. **建 Secret**：`deploy/secrets.sh` 按密钥文件建好模型 key、PG 口令、对象存储密钥、client-api 的 Bearer key、登录代理的两个 key、插件仓库的 deploy key，以及部署补丁的 ConfigMap。
 5. **应用**：NAS 的 PV / PVC → dsh 的 Deployment 和 Service → 登录代理 → Ingress。过一遍第五节的检查清单。
-6. **装平台插件**（按顺序）：`session-postgres` → `attachment-oss` → `client-api` → `proxy-auth` → `ops-log`，联调时加 `component-debug`。重启一次，然后 `deploy/plugin-release.sh adopt` 把这个首次版本登记下来。
+6. **装服务化插件**（按顺序）：`session-postgres` → `attachment-oss` → `client-api` → `proxy-auth` → `ops-log`，联调时加 `component-debug`。重启一次，然后 `deploy/plugin-release.sh adopt` 把这个首次版本登记下来。
 7. **配模型**：登录工作台，「设置 → 模型」加提供商；能看图的模型声明图片输入。
 8. **装业务插件**，把 client-api 的 `agentPreset` 配成入口 preset，重启。
 9. **接网关**：后端地址指向 dsh 的 Service，带 Bearer key。
