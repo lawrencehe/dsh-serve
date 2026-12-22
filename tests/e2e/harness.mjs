@@ -21,6 +21,7 @@ const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () =
  *   含「发组件」     正文里夹一个 <COMPONENT>…</COMPONENT>，标签故意切在两片之间
  *   含「看上下文」   报出第一条提问里请求上下文的字段名
  *   含「看附件」     报出最后一条提问里图片块的个数
+ *   含「查身份」     先调用工具 whoami（fixtures/turn-user），再原样报出工具结果
  */
 export async function startModel() {
   const state = { slowStarted: 0, requests: 0 }
@@ -36,6 +37,15 @@ export async function startModel() {
       const last = text(lastMsg)
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       const frame = (delta, finish = null) => res.write('data: ' + JSON.stringify({ id: 'm', object: 'chat.completion.chunk', created: 1, model: 'mock', choices: [{ index: 0, delta, finish_reason: finish }] }) + '\n\n')
+      if (last.includes('查身份')) {
+        const tail = (body.messages ?? []).at(-1)
+        if (tail?.role !== 'tool') {
+          frame({ tool_calls: [{ index: 0, id: 'call_' + state.requests, type: 'function', function: { name: 'whoami', arguments: '{}' } }] })
+          frame({}, 'tool_calls')
+          return res.end('data: [DONE]\n\n')
+        }
+        frame({ content: text(tail) })
+      }
       frame({ content: '看到' + asks.length + '个提问。' })
       if (last.includes('慢答')) { state.slowStarted += 1; for (let i = 0; i < 200 && !res.destroyed; i += 1) { frame({ content: '慢' + i + ' ' }); await sleep(50) } }
       if (last.includes('发组件')) { frame({ content: '前文<COMPONENT>{"scene":"ask","type":"card",' }); frame({ content: '"data":{"a":1}}</COMPONENT>后文' }) }

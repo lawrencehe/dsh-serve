@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { answerEvents, apply, COMPONENT_EVENT, Config } from '../src/index.ts'
+import { answerEvents, apply, COMPONENT_EVENT, Config, type TurnUserService } from '../src/index.ts'
 import { harnessHooks } from './harness-hooks.ts'
 
 const KEY = 'test-key-123'
@@ -75,6 +75,8 @@ interface Harness {
   /** 假的工作区注册表：目录 → 名称和挂上去的会话 */
   workspaces: Map<string, { title: string; sessions: string[] }>
   addForeignAgent(id: string): FakeAgent
+  /** 业务插件看到的「本轮用户」 */
+  turnUser(sessionId: string): string | undefined
   close(): Promise<void>
 }
 
@@ -129,6 +131,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
     agents: { get: (id: string) => agents.get(id), create: open, resume: open },
     agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
     get: (name: string) => services[name],
+    provide: (name: string, value: unknown) => { services[name] = value },
     on: (name: string, fn: Listener) => bus.on(name, fn),
     effect: (fn: () => unknown) => { fn(); return () => {} },
     logger: { info: () => {}, warn: (...a: unknown[]) => { if (process.env.DEBUG_CLIENT_API) console.error(...a) } },
@@ -140,6 +143,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
   return {
     base: 'http://127.0.0.1:' + port + '/v1', agents, created, mounted, lifecycle, dir, workspaces,
     addForeignAgent: (id) => { const a = new FakeAgent(bus, id, script); agents.set(id, a); return a },
+    turnUser: (id) => (services.dshServeTurnUser as TurnUserService).getUser(id),
     close: async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await rm(dir, { recursive: true, force: true }) },
   }
 }
@@ -785,4 +789,115 @@ test('附件：没装 OSS 插件时没有地址，用 id 引用；没有附件�
   })
   assert.equal((await upload(h.base, 'u1', PNG, 'a.png')).status, 503)
   assert.equal((await askWith(h.base, 'u1', [])).status, 200)
+})
+
+// ---- 本轮用户服务 dshServeTurnUser
+
+const waitFor = async (ok: () => boolean): Promise<void> => {
+  for (let i = 0; i < 400; i += 1) { if (ok()) return; await new Promise(r => setTimeout(r, 5)) }
+  throw new Error('等待超时')
+}
+const slowScript: FakeAgent['script'] = () => ({ chunks: Array.from({ length: 20 }, (_, i) => 'c' + i), delayMs: 5 })
+const askAs = (s: Harness, user: string, conversation_id = '', extra: Record<string, unknown> = {}) =>
+  post(s.base + '/chat-messages', { query: 'hi', user, response_mode: 'streaming', conversation_id, ...extra })
+
+test('本轮用户：两个用户同时提问各取各的；只认顶层 user，不认 inputs.user_id；结束后取不到', async () => {
+  const seen: [string, string | undefined][] = []
+  let s!: Harness
+  s = await startHarness({ script: slowScript })
+  try {
+    const both = [askAs(s, 'app-1', '', { inputs: { user_id: 'app-2' } }), askAs(s, 'app-2', '', { inputs: { user_id: 'DEMO-1' } })]
+    await waitFor(() => s.agents.size === 2 && [...s.agents.keys()].every(id => s.turnUser(id)))
+    for (const id of s.agents.keys()) seen.push([id, s.turnUser(id)])
+    const cids = (await Promise.all(both.map(async r => readSse(await r)))).map(f => f[0]!.conversation_id as string)
+    assert.deepEqual(new Map(seen), new Map([[cids[0]!, 'app-1'], [cids[1]!, 'app-2']]))
+    for (const id of cids) assert.equal(s.turnUser(id), undefined)
+    assert.equal(s.turnUser('no-such-session'), undefined)
+  } finally { await s.close() }
+})
+
+test('本轮用户：别人续聊被拒且不影响身份；切回本人后仍正确', async () => {
+  const seen: (string | undefined)[] = []
+  let s!: Harness
+  s = await startHarness({ script: () => { seen.push(s.turnUser([...s.agents.keys()][0]!)); return { chunks: ['ok'] } } })
+  try {
+    const cid = (await readSse(await askAs(s, 'app-1')))[0]!.conversation_id as string
+    assert.equal((await askAs(s, 'app-2', cid)).status, 404)
+    assert.equal(s.turnUser(cid), undefined)
+    await readSse(await askAs(s, 'app-1', cid))
+    assert.deepEqual(seen, ['app-1', 'app-1'])
+  } finally { await s.close() }
+})
+
+test('本轮用户：点停止后立即取不到，下一轮恢复', async () => {
+  const s = await startHarness({ script: slowScript })
+  try {
+    const res = await askAs(s, 'app-1')
+    const cid = [...s.agents.keys()][0]!
+    await waitFor(() => s.turnUser(cid) === 'app-1')
+    const reader = res.body!.getReader()
+    const first = new TextDecoder().decode((await reader.read()).value)
+    await post(s.base + '/chat-messages/' + first.match(/"task_id":"([^"]+)"/)![1] + '/stop', { user: 'app-1' })
+    assert.equal(s.turnUser(cid), undefined)
+    while (!(await reader.read()).done) { /* 读完 */ }
+    const next = askAs(s, 'app-1', cid)
+    await waitFor(() => s.turnUser(cid) === 'app-1')
+    await readSse(await next)
+  } finally { await s.close() }
+})
+
+test('本轮用户：模型出错后清理；客户端断开时保留到这一轮跑完再清理', async () => {
+  const failing = await startHarness({ script: () => ({ chunks: [], error: new Error('模型挂了') }) })
+  try {
+    const cid = (await readSse(await askAs(failing, 'app-1')))[0]!.conversation_id as string
+    assert.equal(failing.turnUser(cid), undefined)
+  } finally { await failing.close() }
+  const s = await startHarness({ script: slowScript })
+  try {
+    const abort = new AbortController()
+    await fetch(s.base + '/chat-messages', { method: 'POST', headers: H, signal: abort.signal, body: JSON.stringify({ query: 'hi', user: 'app-1', response_mode: 'streaming' }) })
+    const cid = [...s.agents.keys()][0]!
+    await waitFor(() => s.turnUser(cid) === 'app-1')
+    abort.abort()
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(s.turnUser(cid), 'app-1')
+    await waitFor(() => s.turnUser(cid) === undefined)
+  } finally { await s.close() }
+})
+
+test('本轮用户：网页工作台里正在跑的那一轮取不到，等它结束才绑定', async () => {
+  let s!: Harness
+  s = await startHarness({ script: slowScript })
+  try {
+    const cid = (await readSse(await askAs(s, 'app-1')))[0]!.conversation_id as string
+    const agent = s.agents.get(cid)!
+    agent.followup({ content: [{ type: 'text', text: '网页端发的' }] })
+    let webDone = false
+    void agent.whenIdle().then(() => { webDone = true })
+    const next = askAs(s, 'app-1', cid)
+    await waitFor(() => { if (!webDone) assert.equal(s.turnUser(cid), undefined); return s.turnUser(cid) === 'app-1' })
+    assert.ok(webDone)
+    await readSse(await next)
+  } finally { await s.close() }
+})
+
+test('本轮用户：真实 cordis 里，别的插件用 ctx.get 就能取到；卸载 client-api 后取不到', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'client-api-cordis-'))
+  const root = new Context()
+  try {
+    await root.plugin({ name: 'stubs', apply(ctx: any) {
+      ctx.provide('webServer', { register: () => () => {} })
+      ctx.provide('agents', { get: () => undefined })
+      ctx.provide('agentDefaultModel', { currentSelection: () => ({}) })
+    } } as any)
+    let business!: Context
+    await root.plugin({ name: 'business', apply(ctx: Context) { business = ctx } } as any)
+    assert.equal(business.get('dshServeTurnUser'), undefined, '没装 client-api 时是 undefined，不抛错')
+    const fiber = root.plugin({ name: 'client-api', inject: ['webServer', 'agents', 'agentDefaultModel'], apply } as any, Config({ dataDir: dir } as Config)) as any
+    await fiber
+    assert.equal(typeof business.get('dshServeTurnUser')?.getUser, 'function')
+    assert.equal(business.get('dshServeTurnUser')!.getUser('x'), undefined)
+    await fiber.dispose()
+    assert.equal(business.get('dshServeTurnUser'), undefined)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

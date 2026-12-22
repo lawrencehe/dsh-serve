@@ -106,6 +106,23 @@ blocking 返回与 `/v1/messages` 的每条消息（`events` 每项与流式帧�
 实现：`src/protocol.ts` 的 `ComponentSplitter` 把模型的逐字输出切成「正文 / 组件」，正文立即下发，只扣住末尾可能是半个开标签的几个字符；
 组件等到闭合标签再整个交出。设计说明见仓库 `docs/DSH-Serve.md`「组件事件」。
 
+## 业务插件取当前用户（0.10.0 起）
+
+工具要按当前登录用户查数、办事时，从服务 `dshServeTurnUser` 取，不要写死账号，也不要让模型把用户 id 填进工具参数：
+
+```ts
+async execute(args, exec) {
+  const user = ctx.get('dshServeTurnUser')?.getUser(exec.agent.id)   // 网关注入的顶层 user，原样返回
+  if (!user) throw new Error('无法确认当前登录账号，请重新登录后再试')
+  // …
+}
+```
+
+- **每次执行工具时现取**，不要在插件启动时取、不要缓存。用 `ctx.get(…)?.`，不要写进 `inject`，没装 client-api 时插件也能加载。
+- **取不到就拒绝**，不要退回固定账号。只在一轮回答进行中有值：已结束、已停止、网页工作台里的对话、子 agent 的会话、定时任务都返回 `undefined`。
+- 返回的是网关给的原文。去前缀、换成业务系统的账号由业务插件自己做；认不出的格式（如演示账号）也要拒绝。
+- 与 `inputs` 里的 `user_id` 无关，那个字段只是给模型看的文字。
+
 ## 用户工作区与会话文件（0.5.0 起）
 
 每个用户的数据都能按用户找到，互不混放：

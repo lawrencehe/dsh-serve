@@ -55,7 +55,20 @@ export * from './protocol.ts'
 export { ConversationStore, userKey } from './store.ts'
 export type { ConversationRecord, MessageRecord } from './store.ts'
 
+/** 当前这一轮是谁在问。业务插件在工具执行时现取，不要在启动时取、不要缓存 */
+export interface TurnUserService {
+  /**
+   * sessionId：会话 id，工具里是 exec.agent.id。返回网关认定的 user 原文。
+   * 没有正在进行的网关请求（已结束、已停止、网页工作台里的对话、子 agent 的会话）时返回 undefined，调用方必须拒绝，不能退回固定账号。
+   */
+  getUser(sessionId: string): string | undefined
+}
+
 declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** 用 ctx.get('dshServeTurnUser') 取：没装本插件时是 undefined */
+    dshServeTurnUser: TurnUserService
+  }
   interface Events {
     /** 业务插件直接发一个组件。没有网关请求在等这个会话时（如网页端聊天）没人接收，等于空操作 */
     'dsh-serve/component'(payload: ComponentPayload): void
@@ -157,6 +170,7 @@ const attachmentBlock = (f: StoredFile) => f.kind === 'image'
 
 interface RunningTurn {
   agent: Agent
+  user: string
   stopped: boolean
 }
 
@@ -202,6 +216,14 @@ export function apply(ctx: Context, config: Config): void {
   const closing = new Map<string, Promise<void>>()
   const running = new Map<string, RunningTurn>()
   const busy = new Set<string>()
+  /** 会话 id → 正在回答的那一轮；只在内存里，不落盘、不进会话日志。同一会话同时只有一轮（见 busy） */
+  const answering = new Map<string, RunningTurn>()
+  ctx.provide('dshServeTurnUser', {
+    getUser(sessionId) {
+      const turn = answering.get(sessionId)
+      return turn && !turn.stopped ? turn.user : undefined
+    },
+  })
   const uploads = new Slots(config.maxConcurrentUploads)
   const attachments = (): Attachments | undefined => ctx.get('attachments') as Attachments | undefined
 
@@ -372,12 +394,15 @@ export function apply(ctx: Context, config: Config): void {
     })
     try {
       await agent.whenIdle()
+      // 等上一轮（可能是网页工作台发起的）结束后才绑定，免得它取到这一轮的用户
+      answering.set(agent.session.id, turn)
       agent.followup(createUserMessage({ content: [{ type: 'text', text }, ...files.map(attachmentBlock)], source: { kind: 'user' } }))
       // followup 只是入队：让出一拍，等这一轮真正开始后再等空闲
       await new Promise(resolve => setTimeout(resolve, 0))
       await agent.whenIdle()
       await ctx.get('sessions')?.flush(agent.session)
     } finally {
+      answering.delete(agent.session.id)
       offStream(); offComponent(); offErr(); offEnd()
     }
     return { answer, error }
@@ -417,7 +442,7 @@ export function apply(ctx: Context, config: Config): void {
     try {
       const agent = await agentForTurn(conversationId, isNew, user)
       if (isNew) { store.put(conv); await store.save(user, conv) }
-      const turn: RunningTurn = { agent, stopped: false }
+      const turn: RunningTurn = { agent, user, stopped: false }
       running.set(r.taskId, turn)
       if (streaming) {
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' })

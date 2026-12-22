@@ -140,6 +140,14 @@ export function apply(ctx, config) {
     const closing = new Map();
     const running = new Map();
     const busy = new Set();
+    /** 会话 id → 正在回答的那一轮；只在内存里，不落盘、不进会话日志。同一会话同时只有一轮（见 busy） */
+    const answering = new Map();
+    ctx.provide('dshServeTurnUser', {
+        getUser(sessionId) {
+            const turn = answering.get(sessionId);
+            return turn && !turn.stopped ? turn.user : undefined;
+        },
+    });
     const uploads = new Slots(config.maxConcurrentUploads);
     const attachments = () => ctx.get('attachments');
     /** 附件的临时地址；没有 OSS 时为 null。生成失败只告警，不影响历史消息的文字 */
@@ -335,6 +343,8 @@ export function apply(ctx, config) {
         });
         try {
             await agent.whenIdle();
+            // 等上一轮（可能是网页工作台发起的）结束后才绑定，免得它取到这一轮的用户
+            answering.set(agent.session.id, turn);
             agent.followup(createUserMessage({ content: [{ type: 'text', text }, ...files.map(attachmentBlock)], source: { kind: 'user' } }));
             // followup 只是入队：让出一拍，等这一轮真正开始后再等空闲
             await new Promise(resolve => setTimeout(resolve, 0));
@@ -342,6 +352,7 @@ export function apply(ctx, config) {
             await ctx.get('sessions')?.flush(agent.session);
         }
         finally {
+            answering.delete(agent.session.id);
             offStream();
             offComponent();
             offErr();
@@ -392,7 +403,7 @@ export function apply(ctx, config) {
                 store.put(conv);
                 await store.save(user, conv);
             }
-            const turn = { agent, stopped: false };
+            const turn = { agent, user, stopped: false };
             running.set(r.taskId, turn);
             if (streaming) {
                 res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });

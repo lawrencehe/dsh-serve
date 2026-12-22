@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * client-api 的目标域题目：接入层有没有把它该做的事做对——鉴权、流式和阻塞、多轮、请求上下文、按用户隔离、
- * 会话管理、组件事件、停止和并发、空闲释放、每用户工作区、附件上传和引用、重启后还在。
+ * 会话管理、组件事件、停止和并发、空闲释放、每用户工作区、附件上传和引用、重启后还在、业务插件取本轮用户。
  *   DSH_BIN=<目标版本的 dsh> node tests/e2e/client-api.mjs [--keep]      先在 plugins/client-api 里 npm run build
  * 会话和附件用 dsh 自带的本地存储，不需要 PG 和对象存储。
  */
@@ -11,7 +11,7 @@ import { createEnv, sleep, until } from './harness.mjs'
 
 const KEY = 'e2e-key'
 const env = await createEnv({
-  name: 'client-api', plugins: ['client-api'], env: { DSH_SERVE_CLIENT_API_KEY: KEY },
+  name: 'client-api', plugins: ['client-api', '../tests/e2e/fixtures/turn-user'], env: { DSH_SERVE_CLIENT_API_KEY: KEY },
   patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + e.workspace + "', agentPreset: minimal, appName: 题目应用, contextKeys: [scene, user_id], idleReleaseMs: 1500, maxConcurrentTurns: 2}\n",
 })
 const { check, section } = env
@@ -118,7 +118,14 @@ try {
   check('别人不能引用', (await ask('ux', '第1问：看附件', '', image(up.body.id))).status === 400)
   check('外部地址不下载，直接拒绝', (await ask('uf', '第2问：看附件', f1.id, { files: [{ type: 'image', transfer_method: 'remote_url', url: 'http://169.254.169.254/latest/meta-data' }] })).status === 400)
 
-  section('10 重启后还在')
+  section('10 业务插件取本轮用户')
+  const who = (user, n, id = '', inputUser = user) => ask(user, '第' + n + '问：查身份', id, { inputs: { scene: 'ASK', user_id: inputUser } })
+  const [w1, w2] = await Promise.all([who('app-1', 1), who('app-2', 1)])
+  check('两个用户同时调工具，各取到自己', w1.answer.includes('本轮用户[app-1]') && w2.answer.includes('本轮用户[app-2]'), w1.answer + ' / ' + w2.answer)
+  check('别人续不了，本人再问仍是自己', (await who('app-2', 2, w1.id)).status === 404 && (await who('app-1', 2, w1.id)).answer.includes('本轮用户[app-1]'))
+  check('inputs.user_id 换成别人，身份不变', (await who('app-1', 3, w1.id, 'app-2')).answer.includes('本轮用户[app-1]'))
+
+  section('11 重启后还在')
   await env.stop(); await env.start({}, { ready })
   const list2 = (await get('/v1/conversations?user=ua&limit=20')).body.data ?? []
   check('重启后列表和名字还在', list2.find((c) => c.id === cid)?.name === '新名字')

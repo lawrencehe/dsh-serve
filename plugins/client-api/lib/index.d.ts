@@ -4,7 +4,19 @@ import { type ComponentPayload } from './protocol.ts';
 export * from './protocol.ts';
 export { ConversationStore, userKey } from './store.ts';
 export type { ConversationRecord, MessageRecord } from './store.ts';
+/** 当前这一轮是谁在问。业务插件在工具执行时现取，不要在启动时取、不要缓存 */
+export interface TurnUserService {
+    /**
+     * sessionId：会话 id，工具里是 exec.agent.id。返回网关认定的 user 原文。
+     * 没有正在进行的网关请求（已结束、已停止、网页工作台里的对话、子 agent 的会话）时返回 undefined，调用方必须拒绝，不能退回固定账号。
+     */
+    getUser(sessionId: string): string | undefined;
+}
 declare module '@deepseek-ai/cordis' {
+    interface Context {
+        /** 用 ctx.get('dshServeTurnUser') 取：没装本插件时是 undefined */
+        dshServeTurnUser: TurnUserService;
+    }
     interface Events {
         /** 业务插件直接发一个组件。没有网关请求在等这个会话时（如网页端聊天）没人接收，等于空操作 */
         'dsh-serve/component'(payload: ComponentPayload): void;
