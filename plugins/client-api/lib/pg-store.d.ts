@@ -15,8 +15,8 @@ export declare class PgConversationStore extends ConversationStore {
     private readonly pool;
     private readonly options;
     private readonly warn;
-    /** 每个会话在内存里的版本；和库里一样的行不用再解析 */
-    private readonly revs;
+    /** 每个会话上次和库里一致时的版本和样子；版本和库里一样的行不用再解析 */
+    private readonly synced;
     /** 内存里改了但没写成功的会话，下次请求先补写 */
     private readonly dirty;
     constructor(dir: string, options: PgOptions, warn: (message: string) => void);
@@ -29,6 +29,8 @@ export declare class PgConversationStore extends ConversationStore {
     getFile(user: string, id: string): Promise<StoredFile | undefined>;
     findFile(user: string, kind: AttachmentKind, sha256: string): Promise<StoredFile | undefined>;
     private refresh;
+    /** 写一次。库里的版本不是自己上次见到的，就并进对方的改动再写 */
+    private swap;
     /** 同一会话串行写；写的是轮到它时的最新内容 */
     private enqueue;
     /** 把文件版索引搬进来：PG 里已有的会话不覆盖，文件不改不删，可以重复跑。返回新搬进来的会话数 */

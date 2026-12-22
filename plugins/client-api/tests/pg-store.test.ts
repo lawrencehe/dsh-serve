@@ -106,6 +106,47 @@ describe('PG 会话索引', { skip: !hasPg }, () => {
     assert.deepEqual(ids(s, 'gap'), ['g1', 'g2'])
   })
 
+  test('C01 两个实例同时改同一会话：各自的改动都留下，后写的不覆盖先写的', async () => {
+    const a = await open(), b = await open(), c = await open()
+    const messages = (): MessageRecord[] => [msg('m1'), msg('m2'), msg('m3')]
+    await a.loadUser('both')
+    a.put({ ...conv('w1', 'both', 1), messages: messages() }); await a.save('both', a.get('w1', 'both'))
+    a.put({ ...conv('w2', 'both', 1), messages: messages() }); await a.save('both', a.get('w2', 'both'))
+    await b.loadUser('both')
+    const onA = a.get('w1', 'both')!, onB = b.get('w1', 'both')!
+    // B 改名、给 m1 反馈；A 手里还是旧的，这时一轮答完，又给 m2 反馈
+    onB.name = 'B 改的名'; onB.messages[0]!.feedback = 'like'; await b.save('both', onB)
+    onA.messages.push({ ...msg('m4', 'A 上的一问'), created_at: 5 }); onA.updated_at = 5; onA.messages[1]!.feedback = 'dislike'
+    await a.save('both', onA)
+    // B 再答一轮：它也没有重新读过
+    onB.messages.push({ ...msg('m5', 'B 上的一问'), created_at: 6 }); onB.updated_at = 6; await b.save('both', onB)
+    await c.loadUser('both')
+    const seen = c.get('w1', 'both')!
+    assert.equal(seen.name, 'B 改的名')
+    assert.deepEqual(seen.messages.map(m => [m.id, m.feedback]), [['m1', 'like'], ['m2', 'dislike'], ['m3', undefined], ['m4', undefined], ['m5', undefined]])
+    assert.equal(seen.updated_at, 6)
+    assert.deepEqual(JSON.parse(JSON.stringify(onB)), seen, '写的人手里的对象也并进了对方的改动')
+
+    // 一边删除，另一边的一轮才答完：不能把删掉的又写回来
+    const goneB = b.get('w2', 'both')!, lateA = a.get('w2', 'both')!
+    goneB.status = 'deleted'; await b.save('both', goneB)
+    lateA.messages.push(msg('late')); await a.save('both', lateA)
+    await c.loadUser('both')
+    assert.deepEqual(ids(c, 'both'), ['w1'])
+    assert.equal(a.get('w2', 'both'), undefined)
+
+    // 撤销自己给的反馈也是改动；真正同时写，一条都不丢
+    onB.messages[0]!.feedback = undefined; await b.save('both', onB)
+    await a.loadUser('both')
+    await Promise.all([a, b].flatMap((s, k) => Array.from({ length: 10 }, async (_, i) => {
+      const r = s.get('w1', 'both')!
+      r.messages.push({ ...msg('p' + k + '-' + i), created_at: 10 + i }); await s.save('both', r)
+    })))
+    await c.loadUser('both')
+    assert.equal(c.get('w1', 'both')!.messages.length, 25)
+    assert.equal(c.get('w1', 'both')!.messages[0]!.feedback, undefined)
+  })
+
   test('没有变化的会话不重复取', async () => {
     const s = await open()
     await s.loadUser('same')

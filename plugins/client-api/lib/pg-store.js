@@ -6,7 +6,7 @@
  *
  * 每次请求先拿内存里已有的 (id, rev) 和库里比，取 rev 不同的行，所以用户换到别的容器、再换回来，也不会读到旧数据。
  * 不能只取「比上次看到的大」的：rev 是先分配、后提交，晚提交的小 rev 会被永远跳过。
- * 同一用户同一时间仍只能由一个容器处理：同一个会话两边同时改，后写的覆盖先写的。
+ * 写的时候比较交换：库里的 rev 还是自己上次见到的才写得进去；不是就说明别的容器改过，读回来合并后重写，见 mergeInto。
  */
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -29,12 +29,44 @@ export function pgFromEnv(env) {
 const TABLE = 'client_api_conversations';
 const FILES = 'client_api_files';
 const REV = "nextval('client_api_rev')";
+const feedbackOf = (m) => m.feedback || m.feedbackContent ? JSON.stringify([m.feedback, m.feedbackContent]) : '';
+const baseOf = (c) => ({ name: c.name, feedback: new Map(c.messages.flatMap((m) => { const f = feedbackOf(m); return f ? [[m.id, f]] : []; })) });
+/**
+ * 别的容器改过同一个会话：把它的改动并进手里这份（就地改，正在进行的一轮拿着同一个对象）。
+ * 消息两边的都留；会话名、反馈以自己改过的为准，没改过就用对方的；任何一边删了就是删了。
+ */
+function mergeInto(mine, theirs, base) {
+    if (mine.name === base.name)
+        mine.name = theirs.name;
+    if (theirs.status === 'deleted')
+        mine.status = 'deleted';
+    mine.updated_at = Math.max(mine.updated_at, theirs.updated_at);
+    const own = new Map(mine.messages.map(m => [m.id, m]));
+    const messages = theirs.messages.map((t) => {
+        const m = own.get(t.id);
+        if (!m)
+            return t;
+        own.delete(t.id);
+        if (feedbackOf(m) === (base.feedback.get(m.id) ?? '')) {
+            m.feedback = t.feedback;
+            m.feedbackContent = t.feedbackContent;
+        }
+        return m;
+    });
+    for (const m of own.values()) {
+        const at = messages.findIndex(t => t.created_at > m.created_at);
+        messages.splice(at < 0 ? messages.length : at, 0, m);
+    }
+    mine.messages = messages;
+}
+/** 连续冲突这么多次就放弃这一次写入，留到下次请求补写 */
+const MAX_CONFLICTS = 20;
 export class PgConversationStore extends ConversationStore {
     pool;
     options;
     warn;
-    /** 每个会话在内存里的版本；和库里一样的行不用再解析 */
-    revs = new Map();
+    /** 每个会话上次和库里一致时的版本和样子；版本和库里一样的行不用再解析 */
+    synced = new Map();
     /** 内存里改了但没写成功的会话，下次请求先补写 */
     dirty = new Map();
     constructor(dir, options, warn) {
@@ -111,15 +143,14 @@ export class PgConversationStore extends ConversationStore {
             await this.enqueue(c);
         const data = this.users.get(user) ?? { user, conversations: {} };
         const known = new Map(Object.keys(data.conversations).flatMap((id) => {
-            const rev = this.revs.get(id);
+            const rev = this.synced.get(id)?.rev;
             return rev === undefined ? [] : [[id, rev]];
         }));
         const { rows } = await this.pool.query(`SELECT t.id, t.data, t.rev FROM ${TABLE} t LEFT JOIN unnest($2::text[], $3::bigint[]) AS k(id, rev) ON k.id = t.id
        WHERE t.user_id = $1 AND t.rev IS DISTINCT FROM k.rev`, [user, [...known.keys()], [...known.values()]]);
         for (const row of rows) {
-            const rev = Number(row.rev);
             // 查询期间本进程写过、或正在写这个会话：内存里的更新，不能被查到的旧内容盖掉
-            if (this.revs.get(row.id) !== known.get(row.id) || this.chains.has(row.id))
+            if (this.synced.get(row.id)?.rev !== known.get(row.id) || this.chains.has(row.id))
                 continue;
             const fresh = JSON.parse(row.data);
             const held = data.conversations[row.id];
@@ -128,21 +159,46 @@ export class PgConversationStore extends ConversationStore {
                 Object.assign(held, fresh);
             else
                 data.conversations[row.id] = fresh;
-            this.revs.set(row.id, rev);
+            this.synced.set(row.id, { rev: Number(row.rev), base: baseOf(fresh) });
         }
         this.users.set(user, data);
+    }
+    /** 写一次。库里的版本不是自己上次见到的，就并进对方的改动再写 */
+    async swap(c) {
+        for (let conflicts = 0;; conflicts += 1) {
+            const known = this.synced.get(c.id);
+            const base = baseOf(c); // 和下面写出去的内容是同一时刻的
+            const values = [c.id, c.user, c.status, JSON.stringify(c), c.updated_at];
+            const { rows: written } = known
+                ? await this.pool.query(`UPDATE ${TABLE} SET status = $3, data = $4, rev = ${REV}, updated_at = to_timestamp($5)
+           WHERE id = $1 AND user_id = $2 AND rev = $6::bigint RETURNING rev`, [...values, known.rev])
+                : await this.pool.query(`INSERT INTO ${TABLE} (id, user_id, status, data, rev, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, ${REV}, to_timestamp($6), to_timestamp($5)) ON CONFLICT (id) DO NOTHING RETURNING rev`, [...values, c.created_at]);
+            if (written[0]) {
+                this.synced.set(c.id, { rev: Number(written[0].rev), base });
+                return;
+            }
+            const { rows } = await this.pool.query(`SELECT user_id, data, rev FROM ${TABLE} WHERE id = $1`, [c.id]);
+            const row = rows[0];
+            if (row && row.user_id !== c.user)
+                throw new Error('会话不属于该用户：' + c.id);
+            if (conflicts >= MAX_CONFLICTS)
+                throw new Error('会话一直在被别的容器改写：' + c.id);
+            if (!row) {
+                this.synced.delete(c.id);
+                continue;
+            } // 行被人从库里删了：重新插入
+            const theirs = JSON.parse(row.data);
+            // 没有上次的样子，只可能是自己插入成功、却没收到结果：当作自己没改过
+            mergeInto(c, theirs, known?.base ?? { name: c.name, feedback: new Map() });
+            this.synced.set(c.id, { rev: Number(row.rev), base: baseOf(theirs) });
+        }
     }
     /** 同一会话串行写；写的是轮到它时的最新内容 */
     enqueue(c) {
         const write = async () => {
             try {
-                const { rows } = await this.pool.query(`INSERT INTO ${TABLE} AS t (id, user_id, status, data, rev, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, ${REV}, to_timestamp($5), to_timestamp($6))
-           ON CONFLICT (id) DO UPDATE SET status = excluded.status, data = excluded.data, rev = excluded.rev, updated_at = excluded.updated_at
-           WHERE t.user_id = excluded.user_id RETURNING rev`, [c.id, c.user, c.status, JSON.stringify(c), c.created_at, c.updated_at]);
-                if (!rows[0])
-                    throw new Error('会话不属于该用户：' + c.id);
-                this.revs.set(c.id, Number(rows[0].rev));
+                await this.swap(c);
                 this.dirty.get(c.user)?.delete(c);
             }
             catch (error) {

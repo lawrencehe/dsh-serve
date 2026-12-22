@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 用户路由组件的目标域题目 R01～R17：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
+ * 用户路由组件的目标域题目 R01～R17、写入权 L04～L06、并发写 C01 / C03：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
  * 两个路由副本、假模型。每个实例前面有一个只记日志的转发（「实例前端」），用来判断请求落在了哪个实例、上游有没有被断开。
  *   DSH_BIN=<目标版本的 dsh> DSH_SERVE_TEST_PG_URL=postgres://… node tests/e2e/router.mjs [--keep]
  * 先在 router/ 里 npm ci（node scripts/check.mjs 会做）。没设 DSH_SERVE_TEST_PG_URL 时跳过（CI 里必须设）。
@@ -342,6 +342,23 @@ try {
   check('C03 后来的那个：400 conversation_busy', other3.status === 400 && other3.body.code === 'conversation_busy', other3.status + ' ' + JSON.stringify(other3.body).slice(0, 200))
   const t3 = await s3.done
   check('C03 先来的那个正常答完', complete(t3), JSON.stringify(t3.frames.at(-1)).slice(0, 200))
+
+  section('C01 两个实例同时改同一个会话')
+  const c1x = await ask(r1, 'u1', '第1问：C01'), c1y = await ask(r1, 'u1', '第1问：C01 要删的')
+  const s1x = await slowTurn(c1x.id, 2)
+  const direct = async (method, path, body) => (await call(envs['dsh-1'], method, path, { user: 'u1', body })).status
+  const m1x = (await call(envs['dsh-1'], 'GET', '/v1/messages?user=u1&limit=20&conversation_id=' + c1x.id, { user: 'u1' })).body.data?.[0]?.id
+  const wrote = [await direct('POST', '/v1/conversations/' + c1x.id + '/name', { user: 'u1', name: '回答途中改的名' }), await direct('POST', '/v1/messages/' + m1x + '/feedbacks', { user: 'u1', rating: 'like' })]
+  await s1x.done
+  const s1y = await slowTurn(c1y.id, 2)
+  wrote.push(await direct('DELETE', '/v1/conversations/' + c1y.id, { user: 'u1' }))
+  await s1y.done
+  const after1 = await Promise.all(Object.values(envs).map(async (e) => ({
+    list: (await call(e, 'GET', '/v1/conversations?user=u1&limit=50', { user: 'u1' })).body.data ?? [],
+    messages: (await call(e, 'GET', '/v1/messages?user=u1&limit=20&conversation_id=' + c1x.id, { user: 'u1' })).body.data ?? [],
+  })))
+  check('C01 dsh-0 回答途中在 dsh-1 改名、反馈：答完之后都还在，这一轮也在', wrote.every((s) => s < 300) && after1.every((a) => a.list.find((c) => c.id === c1x.id)?.name === '回答途中改的名' && a.messages.length === 2 && a.messages[0].feedback?.rating === 'like'), wrote.join(',') + ' ' + JSON.stringify(after1.map((a) => [a.list.find((c) => c.id === c1x.id)?.name, a.messages.map((m) => m.feedback)])))
+  check('C01 dsh-0 回答途中在 dsh-1 删除：答完之后不会又冒出来', after1.every((a) => a.list.length > 0 && !a.list.some((c) => c.id === c1y.id)))
 
   section('L05 迁移等待期间回答结束，迁完立即续聊')
   const c5 = await ask(r1, 'u1', '第1问：L05')
