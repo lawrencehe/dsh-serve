@@ -167,6 +167,15 @@ interface LiveAgent {
   lastUsed: number
 }
 
+/** session-postgres 在 ctx.sessionPersistence 上多给的两个方法；别的会话后端没有，没有就当写入权一直在 */
+interface TurnLease {
+  holdForTurn?(id: SessionId): Promise<boolean>
+  releaseTurn?(id: SessionId): Promise<void>
+}
+
+/** 会话正在别的实例上回答 */
+class ConversationBusy extends Error {}
+
 export function apply(ctx: Context, config: Config): void {
   const dataDir = config.dataDir || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'client-api')
   // 存哪里由环境变量定，不放配置：部署方覆盖 config 时是整个替换，漏写一项就会悄悄退回文件
@@ -252,6 +261,43 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  const lease = (): TurnLease | undefined => ctx.get('sessionPersistence') as TurnLease | undefined
+
+  /** 从内存释放一个会话；期间同一会话来新消息要等它释放完 */
+  function release(id: string, entry: LiveAgent): Promise<void> {
+    live.delete(id)
+    if (!entry.dispose || ctx.agents.get(id as SessionId) !== entry.agent) return Promise.resolve()
+    const done = entry.dispose()
+      .catch((e: unknown) => { ctx.logger.warn('client-api: 释放会话失败 session=%s: %s', id, errText(e)) })
+      .finally(() => { closing.delete(id) })
+    closing.set(id, done)
+    return done
+  }
+
+  /**
+   * 取得这个会话的 Agent，并占住写入权直到这一轮结束。
+   * 内存里的 Agent 可能已经过时：用户被迁到别的实例聊过又迁回来，写入权早被那边拿走。这时释放它、从会话日志重新恢复。
+   */
+  async function agentForTurn(conversationId: string, isNew: boolean, user: string): Promise<Agent> {
+    const id = conversationId as SessionId
+    for (let attempt = 0; ; attempt += 1) {
+      let agent: Agent
+      try {
+        agent = await agentFor(conversationId, isNew, user)
+      } catch (e) {
+        if (e instanceof Error && e.name === 'SessionAlreadyOwnedError') throw new ConversationBusy()
+        throw e
+      }
+      if (await lease()?.holdForTurn?.(id) ?? true) return agent
+      // 刚恢复就又被别处接管：说明那边正要回答
+      if (attempt > 0) throw new ConversationBusy()
+      const entry = live.get(conversationId)
+      // 工作台打开的 Agent 不归这里管，释放不了
+      if (!entry?.dispose) throw new Error('会话的写入权已被别的实例取得，本实例的工作台还开着它，要重启 dsh 才能恢复')
+      await release(conversationId, entry)
+    }
+  }
+
   async function agentFor(conversationId: string, isNew: boolean, user: string): Promise<Agent> {
     const id = conversationId as SessionId
     await closing.get(conversationId)
@@ -295,13 +341,7 @@ export function apply(ctx: Context, config: Config): void {
         // 本插件没在用、但网页端正在同一会话里对话：算作使用中
         if (entry.agent.status === 'running') { entry.lastUsed = Date.now(); continue }
         if (Date.now() - entry.lastUsed < config.idleReleaseMs) continue
-        live.delete(id)
-        if (!entry.dispose || ctx.agents.get(id as SessionId) !== entry.agent) continue
-        const done = entry.dispose()
-          .catch((e: unknown) => { ctx.logger.warn('client-api: 释放空闲会话失败 session=%s: %s', id, errText(e)) })
-          .finally(() => { closing.delete(id) })
-        closing.set(id, done)
-        await done
+        await release(id, entry)
       }
     } finally {
       sweeping = false
@@ -375,7 +415,7 @@ export function apply(ctx: Context, config: Config): void {
     let ping: ReturnType<typeof setInterval> | undefined
     const write = (s: string): void => { if (!closed) res.write(s) }
     try {
-      const agent = await agentFor(conversationId, isNew, user)
+      const agent = await agentForTurn(conversationId, isNew, user)
       if (isNew) { store.put(conv); await store.save(user, conv) }
       const turn: RunningTurn = { agent, stopped: false }
       running.set(r.taskId, turn)
@@ -443,6 +483,7 @@ export function apply(ctx: Context, config: Config): void {
         sendJson(res, 200, { event: 'message', ...refs(r), mode: 'advanced-chat', answer: converted.answer, events: converted.events, metadata })
       }
     } catch (e) {
+      if (e instanceof ConversationBusy) return sendError(res, 400, 'conversation_busy', '这个会话正在别处回答，请稍后再试')
       ctx.logger.warn('client-api: chat failed: %s', e instanceof Error ? e.stack : e)
       if (streaming && res.headersSent) {
         write(sseFrame({ event: 'error', ...refs(r), status: 500, code: 'internal', message: errText(e) }))
@@ -452,6 +493,11 @@ export function apply(ctx: Context, config: Config): void {
       }
     } finally {
       if (ping) clearInterval(ping)
+      // 正常结束的一轮已经随 turn/end 释放；这里管没走到那一步的（存会话失败等）。不用等：
+      // 它和下一轮的 holdForTurn 在同一个队列里，先后不会乱；等了反而会让紧接着的下一问被当成「上一条还没结束」
+      void lease()?.releaseTurn?.(conversationId as SessionId).catch((e: unknown) => {
+        ctx.logger.warn('client-api: 释放写入权失败 session=%s: %s', conversationId, errText(e))
+      })
       busy.delete(conversationId)
       const entry = live.get(conversationId)
       if (entry) entry.lastUsed = Date.now()

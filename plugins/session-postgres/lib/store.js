@@ -1,8 +1,10 @@
 /**
  * PostgreSQL 读写，不依赖 dsh 的运行时：两张表、追加写、按 seq 读。
  *
- * 防双写：每个写句柄有一个 writer 标记，打开写时写进 sessions.writer，后打开的生效；
- * 每批写入先锁住会话行，核对 writer 和 event_count，再插入。旧写者的写入会得到 WriterReplacedError。
+ * 防双写：每个写句柄有一个 writer 标记，打开写时写进 sessions.writer；每批写入先锁住会话行，
+ * 核对 writer 和 event_count，再插入。旧写者的写入会得到 WriterReplacedError。
+ * 租约：正在回答的会话 active_until 在将来，这期间别的实例打不开写（WriterBusyError）；空闲的（为空或已过期）谁打开归谁。
+ * 实例名相同的总能接管：同名的新进程就是重启后的自己。
  * 提交结果不明（COMMIT 发出后断线）：重试时 writer 还是自己、但 event_count 已经往前走了，
  * 说明上一次其实写成功了；核对内容一致后只补写剩下的部分。
  */
@@ -11,6 +13,9 @@ class StoreError extends Error {
 }
 /** 写入权已经被另一个写句柄拿走，或会话行已不存在 */
 export class WriterReplacedError extends StoreError {
+}
+/** 会话正在另一个实例上回答，现在不能接管 */
+export class WriterBusyError extends StoreError {
 }
 /** 新建时 id 已被占用 */
 export class SessionExistsError extends StoreError {
@@ -28,10 +33,14 @@ export class PgStore {
     sessions;
     events;
     schema;
+    instance;
+    turnLeaseMs;
     constructor(options) {
         if (!IDENTIFIER.test(options.schema))
             throw new Error('session-postgres: schema 名不合法：' + options.schema);
         this.schema = options.schema;
+        this.instance = options.instance;
+        this.turnLeaseMs = options.turnLeaseMs;
         this.sessions = options.schema + '.sessions';
         this.events = options.schema + '.session_events';
         this.pool = new pg.Pool({
@@ -65,10 +74,17 @@ export class PgStore {
         inherited_event_count integer NOT NULL DEFAULT 0,
         event_count           integer NOT NULL DEFAULT 0,
         writer                text,
+        writer_instance       text,
+        active_until          timestamptz,
         incarnation           uuid NOT NULL DEFAULT gen_random_uuid(),
         created_at            timestamptz NOT NULL DEFAULT now(),
         updated_at            timestamptz NOT NULL DEFAULT now()
       )`);
+            // 旧版本建的表补列。先查再改：ALTER TABLE 就算什么都不用加，也要等到独占锁，会卡住别的实例的读写
+            const { rows } = await client.query(`SELECT count(*)::int AS n FROM pg_attribute WHERE attrelid = $1::regclass AND attname IN ('writer_instance', 'active_until') AND NOT attisdropped`, [this.sessions]);
+            if (rows[0]?.n !== 2) {
+                await client.query(`ALTER TABLE ${this.sessions} ADD COLUMN IF NOT EXISTS writer_instance text, ADD COLUMN IF NOT EXISTS active_until timestamptz`);
+            }
             await client.query(`CREATE INDEX IF NOT EXISTS sessions_workspace_idx ON ${this.sessions} (workspace, updated_at DESC)`);
             await client.query(`CREATE TABLE IF NOT EXISTS ${this.events} (
         session_id text NOT NULL REFERENCES ${this.sessions} (session_id) ON DELETE CASCADE,
@@ -86,10 +102,27 @@ export class PgStore {
         const { rows } = await this.pool.query(`SELECT ${SESSION_COLUMNS} FROM ${this.sessions}`);
         return rows.map(toRow);
     }
-    /** 取得写入权（后来者生效），返回当前的会话行；不存在返回 undefined */
+    /**
+     * 取得写入权，返回当前的会话行；不存在返回 undefined，正在别的实例上回答抛 WriterBusyError。
+     * 取得时会话算空闲：只是打开（比如在工作台里点开看）不挡别的实例，真正开始回答才用 renew 占住。
+     */
     async claim(id, writer) {
-        const { rows } = await this.pool.query(`UPDATE ${this.sessions} SET writer = $2 WHERE session_id = $1 RETURNING ${SESSION_COLUMNS}`, [id, writer]);
-        return rows[0] && toRow(rows[0]);
+        const { rows } = await this.pool.query(`UPDATE ${this.sessions} SET writer = $2, writer_instance = $3, active_until = NULL
+       WHERE session_id = $1 AND (active_until IS NULL OR active_until < now() OR writer_instance = $3) RETURNING ${SESSION_COLUMNS}`, [id, writer, this.instance]);
+        if (rows[0])
+            return toRow(rows[0]);
+        if (await this.get(id) === undefined)
+            return undefined;
+        throw new WriterBusyError('会话正在另一个实例上回答');
+    }
+    /** 确认写入权还是自己的，同时占住 turnLeaseMs；已经不是了返回 false。查和占是同一条语句，中间不会被抢 */
+    async renew(id, writer) {
+        const { rowCount } = await this.pool.query(`UPDATE ${this.sessions} SET active_until = ${this.leaseEnd('$3')} WHERE session_id = $1 AND writer = $2`, [id, writer, this.turnLeaseMs]);
+        return rowCount === 1;
+    }
+    /** 不再占住；写入权仍是自己的，直到别人接管 */
+    async release(id, writer) {
+        await this.pool.query(`UPDATE ${this.sessions} SET active_until = NULL WHERE session_id = $1 AND writer = $2`, [id, writer]);
     }
     /** 读 [offset, offset+length) 的事件和当时的总条数，两者来自同一个快照；会话不存在返回 undefined */
     async read(id, offset, length) {
@@ -108,12 +141,14 @@ export class PgStore {
     /**
      * 从 cursor 起追加一批事件；create 非空表示会话行可能还没建。整批在一个事务里。
      * 同一个 writer 用同样的 cursor 重试是安全的。
+     * answering：写完这一批后是否仍在回答中。是就续期，不是就在同一个事务里释放。
      */
-    async append(id, writer, cursor, events, create) {
+    async append(id, writer, cursor, events, create, answering = false) {
+        const lease = answering ? this.turnLeaseMs : null;
         await this.transaction(async (client) => {
             if (create) {
-                await client.query(`INSERT INTO ${this.sessions} (session_id, workspace, header, format_version, inherited_event_count, writer)
-           VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (session_id) DO NOTHING`, [id, create.workspace ?? null, create.header, create.formatVersion, create.inheritedEventCount, writer]);
+                await client.query(`INSERT INTO ${this.sessions} (session_id, workspace, header, format_version, inherited_event_count, writer, writer_instance, active_until)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, ${this.leaseEnd('$8')}) ON CONFLICT (session_id) DO NOTHING`, [id, create.workspace ?? null, create.header, create.formatVersion, create.inheritedEventCount, writer, this.instance, lease]);
             }
             const { rows } = await client.query(`SELECT event_count, writer FROM ${this.sessions} WHERE session_id = $1 FOR UPDATE`, [id]);
             const row = rows[0];
@@ -135,11 +170,15 @@ export class PgStore {
                 return;
             await client.query(`INSERT INTO ${this.events} (session_id, seq, data)
          SELECT $1, $2::integer + (t.n - 1)::integer, t.data FROM unnest($3::text[]) WITH ORDINALITY AS t(data, n)`, [id, cursor + done, rest]);
-            await client.query(`UPDATE ${this.sessions} SET event_count = $2, updated_at = now() WHERE session_id = $1`, [id, cursor + events.length]);
+            await client.query(`UPDATE ${this.sessions} SET event_count = $2, updated_at = now(), active_until = ${this.leaseEnd('$3')} WHERE session_id = $1`, [id, cursor + events.length, lease]);
         });
     }
     async close() {
         await this.pool.end();
+    }
+    /** 从现在起若干毫秒之后的时刻；参数为 null 时结果也是 null */
+    leaseEnd(param) {
+        return `now() + ${param}::float8 * interval '1 millisecond'`;
     }
     async assertSame(client, id, from, expected) {
         const { rows } = await client.query(`SELECT data FROM ${this.events} WHERE session_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq`, [id, from, from + expected.length]);

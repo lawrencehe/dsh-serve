@@ -102,6 +102,10 @@ spec:
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - name: DSH_HOME
               value: "${DSH_SERVE_DSH_HOME}"
+            # 本实例的名字，和路由表里的实例名一致：会话写入权按它区分实例（插件 session-postgres）。
+            # 连同一个库的每个实例必须不同名，否则会互相抢正在回答的会话
+            - name: DSH_SERVE_INSTANCE
+              value: "${DSH_SERVE_INSTANCE}"
             - name: DSH_PORT
               value: "${DSH_SERVE_PORT}"
             # 经公网域名、Service 名、port-forward 访问时 /api 信任的 authority；不在名单里的 Host 一律被拒

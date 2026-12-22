@@ -19,11 +19,17 @@ export const Config = z.object({
     statementTimeoutMs: z.natural().min(1).default(15000),
     startupGraceMs: z.natural().default(20000),
     batchDelayMs: z.natural().min(1).default(200),
+    instance: z.string(),
+    turnLeaseMs: z.natural().min(1).default(300_000),
     importJsonlRoot: z.string(),
 });
+/** 没给实例名时大家都用这个名字：同名总能接管，等于没有租约（后打开的生效），单实例被强杀后重启不用等到期 */
+const DEFAULT_INSTANCE = 'default';
 export async function apply(ctx, config) {
     const store = new PgStore({
         ...config,
+        // 和 client-api 的开关一样直接读环境变量：部署方覆盖 config 是整个替换，漏写会悄悄变成没有租约
+        instance: config.instance || process.env.DSH_SERVE_INSTANCE || DEFAULT_INSTANCE,
         password: () => process.env[config.passwordEnv] ?? '',
         onIdleError: (error) => { ctx.logger.warn('session-postgres: 空闲连接断开：' + error.message); },
     });

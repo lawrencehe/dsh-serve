@@ -7,7 +7,7 @@
 #   DSH_SERVE_ROUTER_INSTANCE_URLS 是固定地址表（JSON），单实例阶段 dsh 还是 Deployment 时用它把实例名指到 dsh 的 Service。两个至少填一个。
 # - 停止时等在途的 SSE 结束：terminationGracePeriodSeconds 要大于 DSH_SERVE_ROUTER_SHUTDOWN_SECONDS。
 # - 管理用 ../router/route.sh（kubectl exec 进本 Deployment 跑 lib/admin.js）。
-# 未验证：还没有在真实集群上 apply 过。
+# 未验证：本模板经 render.sh 渲染出的清单还没在真实集群上 apply 过（镜像部署过，那次的清单是手工展开的）。
 ---
 apiVersion: v1
 kind: Service

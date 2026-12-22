@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
-  assertStoredId, assertVersion, materializeCreateHeader, SessionAlreadyExistsError, SessionOwnershipLostError, SessionPersistence,
+  assertStoredId, assertVersion, materializeCreateHeader, SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionOwnershipLostError, SessionPersistence,
   SessionPersistenceCorruptionError, SessionPersistenceNotFoundError, validateStoredEvents,
 } from '@deepseek-ai/dsh-session-persistence'
 import type {
@@ -14,7 +14,7 @@ import type {
 import type { Gate } from './gate.ts'
 import { PgSessionHandle, Tracker } from './handle.ts'
 import type { HandleState } from './handle.ts'
-import { SessionExistsError, WriterReplacedError } from './store.ts'
+import { SessionExistsError, WriterBusyError, WriterReplacedError } from './store.ts'
 import type { PgStore, SessionRow } from './store.ts'
 
 const revisionOf = (row: SessionRow): SessionPersistenceRevision => `pg:${row.incarnation}:${row.eventCount}` as SessionPersistenceRevision
@@ -108,11 +108,31 @@ export class PgSessionPersistence extends SessionPersistence {
       }, writer)
     } catch (error) {
       this.tracker.releaseClaim(id)
+      // 上游自带后端在「别处正在写」时抛的就是它，工作台认得：历史照常显示，发消息时提示
+      if (error instanceof WriterBusyError) throw new SessionAlreadyOwnedError(id)
       throw error
     }
   }
 
   flush(): Promise<void> { return this.tracker.flushAll() }
+
+  /**
+   * 接入层在提问前调（不是上游接口，按方法名取用）：确认本实例仍持有这个会话的写入权，同时占住它，别的实例这期间接管不了。
+   * 返回 false 表示写入权已经被接管，手里的 Agent 不能再用，要释放后重新恢复。
+   */
+  async holdForTurn(id: SessionId): Promise<boolean> {
+    const handle = this.tracker.writerOf(id)
+    if (handle === undefined || handle.closeCompletion !== undefined) return false
+    return handle.holdForTurn()
+  }
+
+  /** 这一轮没有正常走完时调，不再占住；正常走完的已经随 turn/end 释放，调了也没有副作用 */
+  async releaseTurn(id: SessionId): Promise<void> {
+    await this.tracker.writerOf(id)?.releaseTurn()
+  }
+
+  renewWrite(id: SessionId, writer: string): Promise<boolean> { return this.store.renew(id, writer) }
+  releaseWrite(id: SessionId, writer: string): Promise<void> { return this.store.release(id, writer) }
 
   async stat(id: SessionId, options?: SessionPersistenceStatOptions): Promise<SessionPersistenceSnapshot | undefined> {
     options?.signal?.throwIfAborted()
@@ -149,11 +169,11 @@ export class PgSessionPersistence extends SessionPersistence {
   }
 
   /** 句柄写入的唯一入口。events 为空表示只落会话头 */
-  async persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string): Promise<void> {
+  async persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string, answering: boolean): Promise<void> {
     try {
       await this.store.append(header.id, writer, state.cursor, events.map(event => JSON.stringify(event)), state.materialized ? undefined : {
         id: header.id, workspace: header.cwd, header: JSON.stringify(header), formatVersion: SESSION_FORMAT_VERSION, inheritedEventCount: state.inheritedEventCount,
-      })
+      }, answering)
     } catch (error) {
       if (error instanceof WriterReplacedError) throw new SessionOwnershipLostError(header.id)
       if (error instanceof SessionExistsError) throw new SessionAlreadyExistsError(header.id)

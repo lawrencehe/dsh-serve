@@ -1,6 +1,6 @@
 {
   "name": "@dsh-serve/dsh-plugin-session-postgres",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH 插件：会话（聊天记录）存 PostgreSQL，替换 dsh 自带的 JSONL 会话持久化",
   "type": "module",
   "main": "lib/index.js",

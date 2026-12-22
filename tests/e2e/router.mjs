@@ -22,7 +22,7 @@ if (!process.env.DSH_SERVE_TEST_PG_URL) {
   process.exit(0)
 }
 const pg = createRequire(join(ROOT, 'router/package.json'))('pg')
-const KEY = 'router-e2e-key'
+const KEY = 'router-e2e-key', PROXY_KEY = 'router-e2e-proxy-key-0123456789-0123456789'
 const CACHE_SECONDS = 2
 const listen = (server, port = 0) => new Promise((r) => server.listen(port, '127.0.0.1', () => r(server.address().port)))
 
@@ -57,19 +57,17 @@ const unholePg = () => { pgHole = false; for (const s of [...links, ...held]) s.
 // ---------- 两个 dsh 实例：各自的 DSH_HOME，共用库和工作目录（多实例部署里 /workspace 是共用的 NAS 目录） ----------
 const shared = mkdtempSync(join(tmpdir(), 'router-e2e-shared-'))
 const makeInstance = (name) => createEnv({
-  name: 'router-' + name, plugins: ['session-postgres', 'client-api'], env: { DSH_SERVE_CLIENT_API_KEY: KEY, ...pgEnv() },
+  name: 'router-' + name, plugins: ['session-postgres', 'client-api', 'proxy-auth'], env: { DSH_SERVE_CLIENT_API_KEY: KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY, DSH_SERVE_INSTANCE: name, ...pgEnv() },
   patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + shared + "', agentPreset: minimal, registerUserWorkspaces: false}\n",
 })
 const envs = { 'dsh-0': await makeInstance('dsh-0'), 'dsh-1': await makeInstance('dsh-1') }
 const main = envs['dsh-0']
 const { check, section } = main
-/**
- * 已知问题：现在会失败、已登记、不在本题目集修。失败时打印 KNOWN、不计入失败；一旦通过就算失败（XPASS），提醒去掉标记改回 check。
- */
-const known = (what, ok, detail, why) => {
-  if (ok) check('XPASS ' + what + '（已知问题看起来修好了：去掉 known 标记，改回 check）', false, detail)
-  else console.log('KNOWN ' + what + '  —— ' + detail + '；已知问题：' + why)
-}
+const writerOf = async (id) => (await db.query('SELECT writer FROM sessions WHERE session_id = $1', [id])).rows[0]?.writer
+/** 绕过路由直接问某个实例 */
+const askDirect = (name, user, query, id) => ask(envs[name], user, query, id)
+/** 在某个实例的工作台里点开一个会话 */
+const workbench = (name, id) => envs[name].openInWorkbench(id, { 'x-dsh-serve-proxy-auth': PROXY_KEY, 'x-dsh-serve-user': 'dev' })
 
 /** 实例前端：只转发、记日志；stop() 之后端口拒绝连接（和实例挂了一样） */
 function makeFront(env) {
@@ -303,8 +301,58 @@ try {
   check('R11 消息是最新的：有在 dsh-1 上的那一问', msgs11.status === 200 && msgs11.body.data?.length === 3 && msgs11.body.data?.at(-1)?.query?.includes('迁移后'), (msgs11.body.data?.length ?? 0) + ' 条')
   const again11 = await ask(r1, 'u1', '第4问：迁回后', cA)
   check('R11 迁回后的续聊落在 dsh-0', fronts['dsh-0'].of('u1').at(-1)?.path === '/v1/chat-messages')
-  known('R11 迁回后续聊，接得上', again11.status === 200 && again11.answer.includes('看到4个提问'), again11.status + ' ' + (again11.answer || JSON.stringify(again11.body)),
-    'dsh-0 内存里还留着这个会话的旧写句柄，写入权已被 dsh-1 拿走；归多容器配套「写入权租约 / 会话归属并发」，见 docs/DSH-Serve.md 第十六节「迁移用户」')
+  check('R11 迁回后续聊，接得上', again11.status === 200 && again11.answer.includes('看到4个提问'), again11.status + ' ' + (again11.answer || JSON.stringify(again11.body)))
+
+  // 以下几题 u1 都在 dsh-0 上，每题用一个新会话
+  const slowTurn = async (id, n) => {
+    let begun
+    const started = new Promise((r) => { begun = r })
+    const done = stream(r1, 'u1', '第' + n + '问：慢答', id, { onFrame: (f) => { if (f.event === 'message') begun() } })
+    await started
+    return { done }
+  }
+  const complete = (s) => s.frames.at(-1)?.event === 'message_end' && s.answer.includes('慢199')
+
+  section('L04 用户正在回答时，在另一个实例的工作台里点开同一个会话')
+  const c4 = await ask(r1, 'u1', '第1问：L04')
+  const w4 = await writerOf(c4.id)
+  const s4 = await slowTurn(c4.id, 2)
+  const bench4 = await workbench('dsh-1', c4.id)
+  await sleep(2000)   // 工作台收到历史之后才在后台恢复 Agent
+  check('L04 工作台照样看得到历史，但拿不走写入权', bench4.snapshot?.type === 'snapshot' && await writerOf(c4.id) === w4)
+  const t4 = await s4.done
+  check('L04 这一轮正常答完', complete(t4), JSON.stringify(t4.frames.at(-1)).slice(0, 200))
+  const n4 = await ask(r1, 'u1', '第3问：L04 下一轮', c4.id)
+  check('L04 下一轮也正常', n4.status === 200 && n4.answer.includes('看到3个提问'), n4.status + ' ' + (n4.answer || JSON.stringify(n4.body)))
+  bench4.close()
+
+  section('L06 工作台点开空闲会话之后，用户在另一个实例上续聊')
+  const c6 = await ask(r1, 'u1', '第1问：L06')
+  const w6 = await writerOf(c6.id)
+  const bench6 = await workbench('dsh-1', c6.id)
+  await until(async () => await writerOf(c6.id) !== w6, 10000, '工作台恢复会话、取得写入权')
+  const n6 = await ask(r1, 'u1', '第2问：L06 续聊', c6.id)
+  check('L06 马上能续聊，接得上', n6.status === 200 && n6.answer.includes('看到2个提问') && fronts['dsh-0'].of('u1').at(-1)?.path === '/v1/chat-messages', n6.status + ' ' + (n6.answer || JSON.stringify(n6.body)))
+  bench6.close()
+
+  section('C03 两个实例同时收到同一个会话的提问')
+  const c3 = await ask(r1, 'u1', '第1问：C03')
+  const s3 = await slowTurn(c3.id, 2)
+  const other3 = await askDirect('dsh-1', 'u1', '第3问：另一个实例上抢话', c3.id)
+  check('C03 后来的那个：400 conversation_busy', other3.status === 400 && other3.body.code === 'conversation_busy', other3.status + ' ' + JSON.stringify(other3.body).slice(0, 200))
+  const t3 = await s3.done
+  check('C03 先来的那个正常答完', complete(t3), JSON.stringify(t3.frames.at(-1)).slice(0, 200))
+
+  section('L05 迁移等待期间回答结束，迁完立即续聊')
+  const c5 = await ask(r1, 'u1', '第1问：L05')
+  const s5m = await slowTurn(c5.id, 2)
+  const move5 = route(['move', 'u1', 'dsh-1', '--drain', '12'])
+  const t5 = await s5m.done
+  check('L05 迁移开始后，正在进行的回答照常答完', complete(t5) && (await routeOf('u1')).state === 'moving', JSON.stringify(t5.frames.at(-1)).slice(0, 200))
+  check('L05 迁移完成', (await move5).code === 0 && (await routeOf('u1')).instance === 'dsh-1')
+  const n5 = await ask(r1, 'u1', '第3问：迁完马上问', c5.id)
+  check('L05 迁完立即续聊成功，接得上', n5.status === 200 && n5.answer.includes('看到3个提问'), n5.status + ' ' + (n5.answer || JSON.stringify(n5.body)))
+  await route(['move', 'u1', 'dsh-0', '--drain', '0'])
 
   section('R12 大文件上传按流转发')
   const SIZE = 160 * 1024 * 1024, boundary = '----router' + randomBytes(6).toString('hex')

@@ -29,6 +29,10 @@ export interface Config {
   startupGraceMs: number
   /** 实时事件最多攒多久写一批，与 dsh 自带后端一致 */
   batchDelayMs: number
+  /** 本实例的名字，多实例时每个实例必须不同、重启后不变。留空读环境变量 DSH_SERVE_INSTANCE */
+  instance?: string
+  /** 正在回答的会话，每次写入后写入权再保留多久；期间别的实例接管不了。回答结束就释放，这个时长只兜底进程崩溃 */
+  turnLeaseMs: number
   /** 填 JSONL 会话目录时，启动时把 PG 里还没有的会话搬进来 */
   importJsonlRoot?: string
 }
@@ -46,12 +50,19 @@ export const Config: z<Config> = z.object({
   statementTimeoutMs: z.natural().min(1).default(15000),
   startupGraceMs: z.natural().default(20000),
   batchDelayMs: z.natural().min(1).default(200),
+  instance: z.string(),
+  turnLeaseMs: z.natural().min(1).default(300_000),
   importJsonlRoot: z.string(),
 }) as z<Config>
+
+/** 没给实例名时大家都用这个名字：同名总能接管，等于没有租约（后打开的生效），单实例被强杀后重启不用等到期 */
+const DEFAULT_INSTANCE = 'default'
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const store = new PgStore({
     ...config,
+    // 和 client-api 的开关一样直接读环境变量：部署方覆盖 config 是整个替换，漏写会悄悄变成没有租约
+    instance: config.instance || process.env.DSH_SERVE_INSTANCE || DEFAULT_INSTANCE,
     password: () => process.env[config.passwordEnv] ?? '',
     onIdleError: (error) => { ctx.logger.warn('session-postgres: 空闲连接断开：' + error.message) },
   })

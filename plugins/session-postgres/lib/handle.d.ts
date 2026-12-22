@@ -12,7 +12,10 @@ export interface HandleState {
 }
 /** 句柄用到的存储操作，由服务实现 */
 export interface HandleStorage {
-    persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string): Promise<void>;
+    /** answering：写完这一批后是否仍在回答中 */
+    persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string, answering: boolean): Promise<void>;
+    renewWrite(id: SessionId, writer: string): Promise<boolean>;
+    releaseWrite(id: SessionId, writer: string): Promise<void>;
     readEvents(header: SessionHeader, offset: number, length: number, signal?: AbortSignal): Promise<{
         eventCount: number;
         events: SessionEvent[];
@@ -35,6 +38,10 @@ export declare class PgSessionHandle implements SessionHandle {
     private paused;
     private draining;
     private lost;
+    /** 实时事件里已写到 turn/start、还没写到 turn/end */
+    private inTurn;
+    /** 接入层要开始一轮了，turn/start 还没来 */
+    private held;
     constructor(init: {
         storage: HandleStorage;
         tracker: Tracker;
@@ -51,13 +58,22 @@ export declare class PgSessionHandle implements SessionHandle {
     flush(options?: SessionHandleFlushOptions): Promise<void>;
     close(): Promise<void>;
     [Symbol.asyncDispose](): Promise<void>;
+    /**
+     * 准备开始一轮回答：确认写入权还在，同时占住会话。返回 false 表示已被别的实例接管，这个句柄再也写不进去。
+     * 恢复会话本身不占（工作台点开看也会恢复），所以由真正要提问的一方来调。
+     */
+    holdForTurn(): Promise<boolean>;
+    /** 这一轮没走到 turn/end 就结束了：不再占住。正常结束的在写 turn/end 时已经释放，这里什么都不做 */
+    releaseTurn(): Promise<void>;
     /** 收下一条实时事件，最多攒 batchDelayMs 写一批 */
     enqueueLive(event: SessionEvent, onBackgroundFailure: (error: unknown) => void): void;
     /** 立刻写完缓冲；失败时按原顺序保留，等下一次 flush 或 close 重试 */
     drainLive(): Promise<void>;
     private drain;
+    /** live：实时事件。只有它们决定是否在回答中；恢复会话时补写的收尾事件、fork 复制的前缀都不算 */
     private persist;
     private write;
+    private releaseLease;
     private enqueueChain;
     private run;
     private assertOpen;
@@ -79,6 +95,7 @@ export declare class Tracker {
     releaseClaim(id: SessionId): void;
     pendingOf(id: SessionId): PendingSession | undefined;
     pendingEntries(): [SessionId, PendingSession][];
+    writerOf(id: SessionId): PgSessionHandle | undefined;
     materialized(id: SessionId): void;
     closeCompletion(id: SessionId): Promise<void> | undefined;
     adopt(handle: PgSessionHandle): PgSessionHandle;

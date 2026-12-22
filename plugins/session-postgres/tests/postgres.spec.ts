@@ -8,7 +8,7 @@ import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-ag
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
-  SessionFormatUnsupportedError, SessionOwnershipLostError, SessionPersistenceCorruptionError,
+  SessionAlreadyOwnedError, SessionFormatUnsupportedError, SessionOwnershipLostError, SessionPersistenceCorruptionError,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -122,6 +122,116 @@ describe.skipIf(!hasPg)('session-postgres', () => {
       const before = (await ctx.sessionPersistence.stat(sid('rev')))?.revision
       await (await ctx.sessionPersistence.open(sid('rev'), 'write')).close()
       expect((await ctx.sessionPersistence.stat(sid('rev')))?.revision).toBe(before)
+    })
+  })
+
+  describe('写入权租约', () => {
+    /** 两个不同名的实例；a 上有一个活的会话 */
+    async function pair(id: string, overrides: Partial<plugin.Config> = {}) {
+      const schema = freshSchema()
+      const [a, b] = [await up(schema, { instance: 'a', ...overrides }), await up(schema, { instance: 'b', ...overrides })]
+      const session = await createLiveSession(a, { id: sid(id) })
+      const handle = await a.sessionPersistence.create(session.header)
+      const row = async (): Promise<{ writer_instance: string | null; answering: boolean }> =>
+        (await admin.query(`SELECT writer_instance, coalesce(active_until > now(), false) AS answering FROM ${schema}.sessions WHERE session_id = $1`, [id])).rows[0] as never
+      return { schema, a, b, session, handle, row }
+    }
+    const start = (n: number) => ['turn/start', { turn: n }] as const
+    const end = (n: number) => ['turn/end', { turn: n, reason: { kind: 'completed' } }] as const
+    const hold = (ctx: Context, id: string): Promise<boolean> => (ctx.sessionPersistence as unknown as { holdForTurn(id: string): Promise<boolean> }).holdForTurn(id)
+    const letGo = (ctx: Context, id: string): Promise<void> => (ctx.sessionPersistence as unknown as { releaseTurn(id: string): Promise<void> }).releaseTurn(id)
+
+    it('L01 正在回答时别的实例打不开写，这一轮正常写完；写完立刻能接管，不等到期', async () => {
+      const { a, b, session, handle, row } = await pair('l01')
+      session.append(...start(1))
+      await a.sessions.flush(session)
+      expect(await row()).toEqual({ writer_instance: 'a', answering: true })
+      await expect(b.sessionPersistence.open(sid('l01'), 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      // 只读不受影响
+      expect(await readAll(b.sessionPersistence, 'l01')).toHaveLength(1)
+      session.append(...end(1))
+      await a.sessions.flush(session)
+      expect((await row()).answering).toBe(false)
+      const taken = await b.sessionPersistence.open(sid('l01'), 'write')
+      expect((await row()).writer_instance).toBe('b')
+      await taken.close()
+      await handle.close()
+    })
+
+    it('L02 占住后超过时长没有新写入：别的实例可以接管，旧写者再写被拒', async () => {
+      const { a, b, session, handle } = await pair('l02', { turnLeaseMs: 200 })
+      session.append(...start(1))
+      await a.sessions.flush(session)
+      await new Promise(resolve => setTimeout(resolve, 400))
+      const taken = await b.sessionPersistence.open(sid('l02'), 'write')
+      session.append(...end(1))
+      await expect(a.sessions.flush(session)).rejects.toThrow()
+      await taken.close()
+      await handle.close().catch(() => {})
+    })
+
+    it('L03 同名实例重启（旧进程没来得及释放）：立刻取回写入权', async () => {
+      const { schema, a, session, handle } = await pair('l03')
+      session.append(...start(1))
+      await a.sessions.flush(session)
+      const again = await up(schema, { instance: 'a' })
+      await (await again.sessionPersistence.open(sid('l03'), 'write')).close()
+      await handle.close().catch(() => {})
+    })
+
+    it('只是打开、恢复时补写的事件不占住：在工作台点开空闲会话不挡别的实例', async () => {
+      const { a, b, session, handle, row } = await pair('l06')
+      session.append(...start(1))
+      session.append(...end(1))
+      await a.sessions.flush(session)
+      const opened = await b.sessionPersistence.open(sid('l06'), 'write')
+      await opened.append([turn(2)])   // 恢复时上游用 append 补写，内容里有没有 turn/start 都不算开始回答
+      expect(await row()).toEqual({ writer_instance: 'b', answering: false })
+      expect(await hold(a, 'l06')).toBe(false)
+      await handle.close().catch(() => {})
+      await (await a.sessionPersistence.open(sid('l06'), 'write')).close()
+      await opened.close().catch(() => {})
+    })
+
+    it('提问前占住：确认和占住是一步，占住后别的实例接管不了；没走完的一轮能放开；关闭也放开', async () => {
+      const { a, b, session, handle, row } = await pair('hold')
+      session.append(...start(1))
+      session.append(...end(1))
+      await a.sessions.flush(session)
+      expect(await hold(a, 'hold')).toBe(true)
+      expect((await row()).answering).toBe(true)
+      await expect(b.sessionPersistence.open(sid('hold'), 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      await letGo(a, 'hold')
+      expect((await row()).answering).toBe(false)
+      expect(await hold(a, 'hold')).toBe(true)
+      await handle.close()
+      expect((await row()).answering).toBe(false)
+      expect(await hold(a, 'hold')).toBe(false)
+    })
+
+    it('新会话：第一次落库的同时写上实例名和占住的时间', async () => {
+      const { a, b, session, handle, row } = await pair('fresh')
+      expect(await hold(a, 'fresh')).toBe(true)
+      await handle.flush()   // 只落会话头，还没有 turn/start
+      expect(await row()).toEqual({ writer_instance: 'a', answering: true })
+      await expect(b.sessionPersistence.open(sid('fresh'), 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      session.append(...start(1))
+      session.append(...end(1))
+      await a.sessions.flush(session)
+      expect((await row()).answering).toBe(false)
+      await handle.close()
+    })
+
+    it('旧版本建的表自动补列，已有会话照常打开', async () => {
+      const schema = freshSchema()
+      const old = await up(schema)
+      const handle = await old.sessionPersistence.create(meta('old'))
+      await handle.append([turn(0)])
+      await handle.close()
+      await admin.query(`ALTER TABLE ${schema}.sessions DROP COLUMN IF EXISTS writer_instance, DROP COLUMN IF EXISTS active_until`)
+      const [a, b] = await Promise.all([up(schema, { instance: 'a' }), up(schema, { instance: 'b' })])
+      await (await a.sessionPersistence.open(sid('old'), 'write')).close()
+      await (await b.sessionPersistence.open(sid('old'), 'write')).close()
     })
   })
 

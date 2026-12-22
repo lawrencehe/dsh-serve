@@ -4,7 +4,8 @@
  * 和 session-postgres（会话日志进 PG）用同一组环境变量，一起切换：
  * DSH_SERVE_SESSION_PG_HOST 设了就用 PG，没设就用文件。
  *
- * 每次请求先取这个用户「比上次看到的新」的行（rev 递增），所以用户换到别的容器、再换回来，也不会读到旧数据。
+ * 每次请求先拿内存里已有的 (id, rev) 和库里比，取 rev 不同的行，所以用户换到别的容器、再换回来，也不会读到旧数据。
+ * 不能只取「比上次看到的大」的：rev 是先分配、后提交，晚提交的小 rev 会被永远跳过。
  * 同一用户同一时间仍只能由一个容器处理：同一个会话两边同时改，后写的覆盖先写的。
  */
 import { readdir, readFile } from 'node:fs/promises';
@@ -34,8 +35,6 @@ export class PgConversationStore extends ConversationStore {
     warn;
     /** 每个会话在内存里的版本；和库里一样的行不用再解析 */
     revs = new Map();
-    /** 每个用户已经读到哪个版本 */
-    seen = new Map();
     /** 内存里改了但没写成功的会话，下次请求先补写 */
     dirty = new Map();
     constructor(dir, options, warn) {
@@ -110,18 +109,23 @@ export class PgConversationStore extends ConversationStore {
     async refresh(user) {
         for (const c of [...this.dirty.get(user) ?? []])
             await this.enqueue(c);
-        const { rows } = await this.pool.query(`SELECT id, data, rev FROM ${TABLE} WHERE user_id = $1 AND rev > $2 ORDER BY rev`, [user, this.seen.get(user) ?? 0]);
         const data = this.users.get(user) ?? { user, conversations: {} };
+        const known = new Map(Object.keys(data.conversations).flatMap((id) => {
+            const rev = this.revs.get(id);
+            return rev === undefined ? [] : [[id, rev]];
+        }));
+        const { rows } = await this.pool.query(`SELECT t.id, t.data, t.rev FROM ${TABLE} t LEFT JOIN unnest($2::text[], $3::bigint[]) AS k(id, rev) ON k.id = t.id
+       WHERE t.user_id = $1 AND t.rev IS DISTINCT FROM k.rev`, [user, [...known.keys()], [...known.values()]]);
         for (const row of rows) {
             const rev = Number(row.rev);
-            this.seen.set(user, rev);
-            if (rev <= (this.revs.get(row.id) ?? 0))
+            // 查询期间本进程写过、或正在写这个会话：内存里的更新，不能被查到的旧内容盖掉
+            if (this.revs.get(row.id) !== known.get(row.id) || this.chains.has(row.id))
                 continue;
             const fresh = JSON.parse(row.data);
-            const known = data.conversations[row.id];
+            const held = data.conversations[row.id];
             // 就地更新：正在进行的一轮对话手里拿着同一个对象
-            if (known)
-                Object.assign(known, fresh);
+            if (held)
+                Object.assign(held, fresh);
             else
                 data.conversations[row.id] = fresh;
             this.revs.set(row.id, rev);

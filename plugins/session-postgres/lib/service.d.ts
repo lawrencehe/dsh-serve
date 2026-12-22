@@ -17,10 +17,19 @@ export declare class PgSessionPersistence extends SessionPersistence {
     create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle>;
     open(id: SessionId, access: SessionAccess, options?: SessionPersistenceOpenOptions): Promise<SessionHandle>;
     flush(): Promise<void>;
+    /**
+     * 接入层在提问前调（不是上游接口，按方法名取用）：确认本实例仍持有这个会话的写入权，同时占住它，别的实例这期间接管不了。
+     * 返回 false 表示写入权已经被接管，手里的 Agent 不能再用，要释放后重新恢复。
+     */
+    holdForTurn(id: SessionId): Promise<boolean>;
+    /** 这一轮没有正常走完时调，不再占住；正常走完的已经随 turn/end 释放，调了也没有副作用 */
+    releaseTurn(id: SessionId): Promise<void>;
+    renewWrite(id: SessionId, writer: string): Promise<boolean>;
+    releaseWrite(id: SessionId, writer: string): Promise<void>;
     stat(id: SessionId, options?: SessionPersistenceStatOptions): Promise<SessionPersistenceSnapshot | undefined>;
     list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>;
     /** 句柄写入的唯一入口。events 为空表示只落会话头 */
-    persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string): Promise<void>;
+    persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string, answering: boolean): Promise<void>;
     readEvents(header: SessionHeader, offset: number, length: number, signal?: AbortSignal): Promise<{
         eventCount: number;
         events: SessionEvent[];

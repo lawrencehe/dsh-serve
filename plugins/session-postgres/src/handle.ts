@@ -26,7 +26,10 @@ export interface HandleState {
 
 /** 句柄用到的存储操作，由服务实现 */
 export interface HandleStorage {
-  persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string): Promise<void>
+  /** answering：写完这一批后是否仍在回答中 */
+  persistBatch(header: SessionHeader, events: readonly SessionEvent[], state: HandleState, writer: string, answering: boolean): Promise<void>
+  renewWrite(id: SessionId, writer: string): Promise<boolean>
+  releaseWrite(id: SessionId, writer: string): Promise<void>
   readEvents(header: SessionHeader, offset: number, length: number, signal?: AbortSignal): Promise<{ eventCount: number; events: SessionEvent[] } | undefined>
 }
 
@@ -49,6 +52,10 @@ export class PgSessionHandle implements SessionHandle {
   private paused = false
   private draining: Promise<void> | undefined
   private lost = false
+  /** 实时事件里已写到 turn/start、还没写到 turn/end */
+  private inTurn = false
+  /** 接入层要开始一轮了，turn/start 还没来 */
+  private held = false
 
   constructor(init: {
     storage: HandleStorage; tracker: Tracker; header: SessionHeader; access: SessionAccess; state: HandleState; batchDelayMs: number; writer?: string
@@ -124,12 +131,40 @@ export class PgSessionHandle implements SessionHandle {
         if (this.buffered.length === 0) break
       }
       await this.chain
+      // 关闭时还占着（回答到一半就关）就放开；放不开也不影响关闭，到期后别的实例自然能接管
+      if (this.held || this.inTurn) await this.releaseLease().catch(() => {})
       this.tracker.release(this, this.state.materialized)
       if (failure !== undefined) throw toError(failure)
     })()
   }
 
   [Symbol.asyncDispose](): Promise<void> { return this.close() }
+
+  /**
+   * 准备开始一轮回答：确认写入权还在，同时占住会话。返回 false 表示已被别的实例接管，这个句柄再也写不进去。
+   * 恢复会话本身不占（工作台点开看也会恢复），所以由真正要提问的一方来调。
+   */
+  holdForTurn(): Promise<boolean> {
+    return this.run('hold', async () => {
+      if (this.access !== 'write' || this.lost) return false
+      // 还没落库的新会话没有行可更新：落库那一批会带上占住的时间
+      if (this.state.materialized && !await this.storage.renewWrite(this.id, this.writer)) {
+        this.lost = true
+        return false
+      }
+      this.held = true
+      return true
+    })
+  }
+
+  /** 这一轮没走到 turn/end 就结束了：不再占住。正常结束的在写 turn/end 时已经释放，这里什么都不做 */
+  releaseTurn(): Promise<void> {
+    return this.enqueueChain(async () => {
+      if (!this.held) return
+      this.held = false
+      if (!this.inTurn) await this.releaseLease()
+    })
+  }
 
   /** 收下一条实时事件，最多攒 batchDelayMs 写一批 */
   enqueueLive(event: SessionEvent, onBackgroundFailure: (error: unknown) => void): void {
@@ -156,7 +191,7 @@ export class PgSessionHandle implements SessionHandle {
       await this.enqueueChain(async () => {
         const batch = this.buffered.splice(0)
         try {
-          await this.persist(materializeAppendBatch(batch))
+          await this.persist(materializeAppendBatch(batch), true)
         } catch (error) {
           this.buffered = batch.concat(this.buffered)
           this.paused = true
@@ -166,21 +201,31 @@ export class PgSessionHandle implements SessionHandle {
     }
   }
 
-  private async persist(batch: readonly SessionEvent[]): Promise<void> {
+  /** live：实时事件。只有它们决定是否在回答中；恢复会话时补写的收尾事件、fork 复制的前缀都不算 */
+  private async persist(batch: readonly SessionEvent[], live = false): Promise<void> {
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
     if (batch.length === 0) return
     assertContiguous(this.id, batch, this.state.cursor)
-    await this.write(batch)
+    await this.write(batch, live)
   }
 
-  private async write(batch: readonly SessionEvent[]): Promise<void> {
+  private async write(batch: readonly SessionEvent[], live = false): Promise<void> {
     if (this.lost) throw new SessionOwnershipLostError(this.id)
+    let { inTurn, held } = this
+    if (live) {
+      for (const { type } of batch) {
+        if (type === 'turn/start') inTurn = true
+        else if (type === 'turn/end') inTurn = held = false
+      }
+    }
     try {
-      await this.storage.persistBatch(this.header, batch, this.state, this.writer)
+      await this.storage.persistBatch(this.header, batch, this.state, this.writer, inTurn || held)
     } catch (error) {
       if (error instanceof SessionOwnershipLostError) this.lost = true
       throw error
     }
+    this.inTurn = inTurn
+    this.held = held
     this.state.materialized = true
     this.state.cursor += batch.length
     this.state.primed = undefined
@@ -188,13 +233,18 @@ export class PgSessionHandle implements SessionHandle {
     this.tracker.materialized(this.id)
   }
 
-  private enqueueChain(op: () => Promise<void>): Promise<void> {
+  private async releaseLease(): Promise<void> {
+    if (this.lost || !this.state.materialized) return
+    await this.storage.releaseWrite(this.id, this.writer)
+  }
+
+  private enqueueChain<T>(op: () => Promise<T>): Promise<T> {
     const next = this.chain.then(op)
     this.chain = next.catch(() => {})
     return next
   }
 
-  private async run(operation: string, op: () => Promise<void>): Promise<void> {
+  private async run<T>(operation: string, op: () => Promise<T>): Promise<T> {
     this.assertOpen(operation)
     return this.enqueueChain(async () => {
       this.assertOpen(operation)
@@ -231,6 +281,7 @@ export class Tracker {
   releaseClaim(id: SessionId): void { this.writers.delete(id) }
   pendingOf(id: SessionId): PendingSession | undefined { return this.pending.get(id) }
   pendingEntries(): [SessionId, PendingSession][] { return [...this.pending.entries()] }
+  writerOf(id: SessionId): PgSessionHandle | undefined { return this.writers.get(id) ?? undefined }
   materialized(id: SessionId): void { this.pending.delete(id) }
   closeCompletion(id: SessionId): Promise<void> | undefined { return this.writers.get(id)?.closeCompletion }
 

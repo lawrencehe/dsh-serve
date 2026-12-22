@@ -43,7 +43,7 @@ export function rawStore(schema: string): PgStore {
   used.add(schema)
   return new PgStore({
     host: url.hostname, port: Number(url.port), database: url.pathname.slice(1), user: url.username, password: () => process.env[PASSWORD_ENV] ?? '',
-    schema, ssl: false, poolMax: 4, connectTimeoutMs: 2000, statementTimeoutMs: 5000, onIdleError: () => {},
+    schema, ssl: false, instance: 'raw', turnLeaseMs: 300_000, poolMax: 4, connectTimeoutMs: 2000, statementTimeoutMs: 5000, onIdleError: () => {},
   })
 }
 

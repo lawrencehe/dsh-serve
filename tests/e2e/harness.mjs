@@ -112,6 +112,18 @@ export async function createEnv({ name, plugins, patch = () => '', env = {} }) {
     })
     req.on('error', (e) => resolve({ status: 0, text: String(e) })); req.end(body)
   })
+  /**
+   * 像工作台那样点开一个会话：订阅会话流并要求在后台恢复 Agent（session/follow + activate）。
+   * 收到历史快照就返回；和真的工作台一样，断开之后恢复出来的 Agent 仍留在进程里。
+   */
+  self.openInWorkbench = (sessionId, headers) => new Promise((resolve, reject) => {
+    const ws = new WebSocket('ws://127.0.0.1:' + self.port + '/api/remote.mux', { headers })
+    const timer = setTimeout(() => { ws.close(); reject(new Error('工作台打开会话超时')) }, 20000)
+    const done = (f, v) => { clearTimeout(timer); f(v) }
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'open', streamId: 'e2e', endpoint: 'session/follow', payload: { args: { request: { address: { kind: 'session', sessionId }, activate: true } } } }))
+    ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === 'item') done(resolve, { snapshot: m.value, close: () => ws.close() }); else done(reject, new Error('工作台打开会话失败：' + e.data)) }
+    ws.onerror = (e) => done(reject, new Error('工作台连不上：' + (e.message ?? e.error)))
+  })
   /** 收尾：停进程、删临时目录，返回失败数 */
   self.finish = async (error) => {
     if (error) { self.check('脚本跑完', false, String(error?.stack ?? error)); console.log(String(error?.stderr ?? '').slice(-2000)); console.log(self.logs.slice(-3000)) }

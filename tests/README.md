@@ -7,13 +7,11 @@
 | client-api | 接入层：鉴权、流式和阻塞、多轮、请求上下文、按用户隔离、会话管理、组件事件、停止和并发上限、空闲释放、每用户工作区、附件上传和引用、重启后还在 | `tests/e2e/client-api.mjs` | `DSH_BIN=… node tests/e2e/client-api.mjs` | 34 |
 | proxy-auth | 只有带着正确信任头的请求才被当成已登录 | `tests/e2e/proxy-auth.mjs` | 同上 | 10 |
 | ops-log | 出事之后查得到：启动时装了什么、谁发了什么请求、配置被改过什么；日志里没有密钥；保留期清理 | `tests/e2e/ops-log.mjs` | 同上 | 13 |
-| router | 用户路由 R01～R17：新用户分给人数最少的实例、同一用户始终落在同一实例、两个副本并发分配只有一行、加实例老用户不动、SSE 逐帧、断开传到上游、缺用户头 / key 不对、实例停掉 503 不改派、迁移和迁回、大文件按流转发、库断开用缓存、库黑洞时就绪探针不被拖住、容量预警和满了照分、活跃天数、实例改名；另有回填、日志格式。两个真实 dsh 实例 + 两个路由副本 + 测试库 | `tests/e2e/router.mjs` | 另要 `DSH_SERVE_TEST_PG_URL`，先在 `router/` 里 `npm ci`；没设库时跳过（CI 里必须设） | 57 |
+| router | 用户路由 R01～R17、写入权租约 L04～L06 和 C03：新用户分给人数最少的实例、同一用户始终落在同一实例、两个副本并发分配只有一行、加实例老用户不动、SSE 逐帧、断开传到上游、缺用户头 / key 不对、实例停掉 503 不改派、迁移和迁回、工作台在另一个实例点开会话不影响用户、两个实例同时提问只有一个在答、大文件按流转发、库断开用缓存、库黑洞时就绪探针不被拖住、容量预警和满了照分、活跃天数、实例改名；另有回填、日志格式。两个真实 dsh 实例 + 两个路由副本 + 测试库 | `tests/e2e/router.mjs` | 另要 `DSH_SERVE_TEST_PG_URL`，先在 `router/` 里 `npm ci`；没设库时跳过（CI 里必须设） | 67 |
 | session-postgres | 会话是否正确落到 PG：搬迁、换容器后续聊、强杀后没有半条数据、库断开时明确失败、撤掉开关能退回 | `plugins/session-postgres/scripts/e2e.mjs` | 另要 `DSH_SERVE_TEST_PG_URL` | 25 |
 | attachment-oss | 附件以对象存储为准：搬迁、换容器取回、越权、对象存储断开 | `plugins/attachment-oss/scripts/e2e.mjs`、`live.mjs` | **要真实的桶和密钥，不进 CI，手工跑** | 14 |
 
 `node tests/e2e/run.mjs` 依次跑 `tests/e2e/` 下的全部题目集。再往下一层是各插件和 `router/` 的 `tests/` 里的单元测试（`node scripts/check.mjs`）和安装冒烟（`scripts/smoke-install.sh`）。
-
-**已知问题（不算失败）**：router 的 R11「迁回后续聊」现在会失败（迁回最近处理过该会话的实例，续聊返回 500 `write ownership was lost`，原因见 `docs/DSH-Serve.md` 第十六节「迁移用户」），题目里标成 `KNOWN`，不计入失败；修好后它会变成 `XPASS` 并让题目集失败，提醒把标记去掉、改回普通检查。
 
 写新题目用 `tests/e2e/harness.mjs`：装指定的插件、起假模型、启停 dsh。假模型按提问里的关键词决定怎么答（「第N问」计数、「慢答」「发组件」「看上下文」「看附件」），见文件头。
 

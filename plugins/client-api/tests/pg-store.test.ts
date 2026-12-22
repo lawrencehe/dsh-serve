@@ -88,6 +88,33 @@ describe('PG 会话索引', { skip: !hasPg }, () => {
     assert.deepEqual(ids(s, 'flaky'), ['f1'])
   })
 
+  test('C02 并发提交：版本号小的那一行晚提交，也不会漏读', async () => {
+    const s = await open()
+    await s.loadUser('gap')
+    const insert = 'INSERT INTO client_api_conversations (id, user_id, status, data, rev, created_at, updated_at) VALUES ($1, $2, $3, $4, nextval(\'client_api_rev\'), now(), now())'
+    const values = (id: string): unknown[] => [id, 'gap', 'normal', JSON.stringify(conv(id, 'gap', 1))]
+    const slow = await base.db.connect()
+    try {
+      await slow.query('BEGIN')
+      await slow.query(insert, values('g1'))          // 先拿到小的 rev，还没提交
+      await base.db.query(insert, values('g2'))       // 后拿到大的 rev，先提交
+      await s.loadUser('gap')
+      assert.deepEqual(ids(s, 'gap'), ['g2'])
+      await slow.query('COMMIT')
+    } finally { slow.release() }
+    await s.loadUser('gap')
+    assert.deepEqual(ids(s, 'gap'), ['g1', 'g2'])
+  })
+
+  test('没有变化的会话不重复取', async () => {
+    const s = await open()
+    await s.loadUser('same')
+    const c = conv('s1', 'same', 1); s.put(c); await s.save('same', c)
+    c.name = '只在内存里改、还没保存'
+    await s.loadUser('same')
+    assert.equal(s.get('s1', 'same')?.name, '只在内存里改、还没保存')
+  })
+
   test('从文件搬进来：逐条一致，已删除的也搬；重复跑不覆盖新内容；坏文件只影响自己；文件不变', async () => {
     const old = new ConversationStore(dir)
     await old.init()

@@ -78,7 +78,7 @@ interface Harness {
   close(): Promise<void>
 }
 
-async function startHarness(options: { presets?: boolean; script?: FakeAgent['script']; disposeMs?: number; config?: Partial<Config>; workspaces?: 'none' | 'broken'; attachments?: unknown } = {}): Promise<Harness> {
+async function startHarness(options: { presets?: boolean; script?: FakeAgent['script']; disposeMs?: number; config?: Partial<Config>; workspaces?: 'none' | 'broken'; attachments?: unknown; persistence?: unknown; resumeError?: () => Error | undefined } = {}): Promise<Harness> {
   await harnessHooks.beforeStart?.()
   const dir = await mkdtemp(join(tmpdir(), 'client-api-plugin-'))
   const bus = new Bus()
@@ -93,6 +93,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
     credentials: { resolve: async () => ({ value: KEY + '\n' }) },  // 故意带换行：插件要 trim
   }
   if (options.attachments) services.attachments = options.attachments
+  if (options.persistence) services.sessionPersistence = options.persistence
   if (options.presets !== false) services.agentPresets = { mount: async (_ctx: unknown, id: string) => { mounted.push(id) } }
   if (options.workspaces !== 'none') services.workspaceRegistry = {
     create: async (path: string, title: string) => {
@@ -107,6 +108,8 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
   }
   const open = async (opts: { sessionId?: string; resumeSessionId?: string; meta?: Record<string, unknown>; setup: (c: unknown) => Promise<void> }) => {
     const id = opts.sessionId ?? opts.resumeSessionId!
+    const refused = opts.resumeSessionId ? options.resumeError?.() : undefined
+    if (refused) throw refused
     if (opts.sessionId) created.push({ sessionId: id, meta: opts.meta ?? {} })
     else lifecycle.push('resume:' + id)
     // 真实的 installModelSelection 会在 agent 作用域上挂监听；给一个能吞掉注册的最小作用域
@@ -302,6 +305,39 @@ test('模型出错：dsh 给的是普通对象（不是 Error）时，也返回�
       assert.equal((await b.json() as Record<string, any>).message, expected)
     } finally { await s.close() }
   }
+})
+
+test('写入权被别的实例拿走过：释放旧的 Agent、重新恢复再答；别处正在回答：400 conversation_busy', async () => {
+  const calls: string[] = []
+  let owned = true, answering = false
+  const h = await startHarness({
+    persistence: {
+      holdForTurn: async (id: string) => { calls.push('hold:' + id); const ok = owned; owned = true; return ok },
+      releaseTurn: async (id: string) => { calls.push('release:' + id) },
+    },
+    resumeError: () => answering ? Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' }) : undefined,
+  })
+  const ask = async (id: string) => {
+    const res = await fetch(h.base + '/chat-messages', { method: 'POST', headers: { authorization: 'Bearer ' + KEY, 'content-type': 'application/json' }, body: JSON.stringify({ query: '你好', user: 'u-lease', conversation_id: id, inputs: {}, response_mode: 'blocking' }) })
+    return { status: res.status, body: await res.json() as Record<string, any> }
+  }
+  try {
+    const first = await ask('')
+    const id = first.body.conversation_id as string
+    assert.equal(first.status, 200)
+    assert.deepEqual(calls, ['hold:' + id, 'release:' + id])
+    assert.equal((await ask(id)).status, 200)
+    assert.deepEqual(h.lifecycle, [], '写入权还在就接着用内存里的 Agent')
+    owned = false
+    assert.equal((await ask(id)).status, 200)
+    assert.deepEqual(h.lifecycle, ['dispose:' + id, 'disposed:' + id, 'resume:' + id])
+    owned = false; answering = true
+    const refused = await ask(id)
+    assert.equal(refused.status, 400)
+    assert.equal(refused.body.code, 'conversation_busy')
+    answering = false
+    assert.equal((await ask(id)).status, 200, '别处答完以后能继续')
+  } finally { await h.close() }
 })
 
 test('同一会话上一轮没结束时再发：400 conversation_busy', async () => {

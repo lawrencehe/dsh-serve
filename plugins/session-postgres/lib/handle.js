@@ -22,6 +22,10 @@ export class PgSessionHandle {
     paused = false;
     draining;
     lost = false;
+    /** 实时事件里已写到 turn/start、还没写到 turn/end */
+    inTurn = false;
+    /** 接入层要开始一轮了，turn/start 还没来 */
+    held = false;
     constructor(init) {
         this.storage = init.storage;
         this.tracker = init.tracker;
@@ -95,12 +99,42 @@ export class PgSessionHandle {
                     break;
             }
             await this.chain;
+            // 关闭时还占着（回答到一半就关）就放开；放不开也不影响关闭，到期后别的实例自然能接管
+            if (this.held || this.inTurn)
+                await this.releaseLease().catch(() => { });
             this.tracker.release(this, this.state.materialized);
             if (failure !== undefined)
                 throw toError(failure);
         })();
     }
     [Symbol.asyncDispose]() { return this.close(); }
+    /**
+     * 准备开始一轮回答：确认写入权还在，同时占住会话。返回 false 表示已被别的实例接管，这个句柄再也写不进去。
+     * 恢复会话本身不占（工作台点开看也会恢复），所以由真正要提问的一方来调。
+     */
+    holdForTurn() {
+        return this.run('hold', async () => {
+            if (this.access !== 'write' || this.lost)
+                return false;
+            // 还没落库的新会话没有行可更新：落库那一批会带上占住的时间
+            if (this.state.materialized && !await this.storage.renewWrite(this.id, this.writer)) {
+                this.lost = true;
+                return false;
+            }
+            this.held = true;
+            return true;
+        });
+    }
+    /** 这一轮没走到 turn/end 就结束了：不再占住。正常结束的在写 turn/end 时已经释放，这里什么都不做 */
+    releaseTurn() {
+        return this.enqueueChain(async () => {
+            if (!this.held)
+                return;
+            this.held = false;
+            if (!this.inTurn)
+                await this.releaseLease();
+        });
+    }
     /** 收下一条实时事件，最多攒 batchDelayMs 写一批 */
     enqueueLive(event, onBackgroundFailure) {
         this.buffered.push(structuredClone(event));
@@ -125,7 +159,7 @@ export class PgSessionHandle {
             await this.enqueueChain(async () => {
                 const batch = this.buffered.splice(0);
                 try {
-                    await this.persist(materializeAppendBatch(batch));
+                    await this.persist(materializeAppendBatch(batch), true);
                 }
                 catch (error) {
                     this.buffered = batch.concat(this.buffered);
@@ -135,30 +169,47 @@ export class PgSessionHandle {
             });
         }
     }
-    async persist(batch) {
+    /** live：实时事件。只有它们决定是否在回答中；恢复会话时补写的收尾事件、fork 复制的前缀都不算 */
+    async persist(batch, live = false) {
         if (this.access !== 'write')
             throw new SessionReadOnlyError(this.id, 'append');
         if (batch.length === 0)
             return;
         assertContiguous(this.id, batch, this.state.cursor);
-        await this.write(batch);
+        await this.write(batch, live);
     }
-    async write(batch) {
+    async write(batch, live = false) {
         if (this.lost)
             throw new SessionOwnershipLostError(this.id);
+        let { inTurn, held } = this;
+        if (live) {
+            for (const { type } of batch) {
+                if (type === 'turn/start')
+                    inTurn = true;
+                else if (type === 'turn/end')
+                    inTurn = held = false;
+            }
+        }
         try {
-            await this.storage.persistBatch(this.header, batch, this.state, this.writer);
+            await this.storage.persistBatch(this.header, batch, this.state, this.writer, inTurn || held);
         }
         catch (error) {
             if (error instanceof SessionOwnershipLostError)
                 this.lost = true;
             throw error;
         }
+        this.inTurn = inTurn;
+        this.held = held;
         this.state.materialized = true;
         this.state.cursor += batch.length;
         this.state.primed = undefined;
         this.observed = this.state.cursor;
         this.tracker.materialized(this.id);
+    }
+    async releaseLease() {
+        if (this.lost || !this.state.materialized)
+            return;
+        await this.storage.releaseWrite(this.id, this.writer);
     }
     enqueueChain(op) {
         const next = this.chain.then(op);
@@ -198,6 +249,7 @@ export class Tracker {
     releaseClaim(id) { this.writers.delete(id); }
     pendingOf(id) { return this.pending.get(id); }
     pendingEntries() { return [...this.pending.entries()]; }
+    writerOf(id) { return this.writers.get(id) ?? undefined; }
     materialized(id) { this.pending.delete(id); }
     closeCompletion(id) { return this.writers.get(id)?.closeCompletion; }
     adopt(handle) {

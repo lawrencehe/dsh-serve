@@ -17,8 +17,6 @@ export declare class PgConversationStore extends ConversationStore {
     private readonly warn;
     /** 每个会话在内存里的版本；和库里一样的行不用再解析 */
     private readonly revs;
-    /** 每个用户已经读到哪个版本 */
-    private readonly seen;
     /** 内存里改了但没写成功的会话，下次请求先补写 */
     private readonly dirty;
     constructor(dir: string, options: PgOptions, warn: (message: string) => void);

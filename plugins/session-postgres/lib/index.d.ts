@@ -21,6 +21,10 @@ export interface Config {
     startupGraceMs: number;
     /** 实时事件最多攒多久写一批，与 dsh 自带后端一致 */
     batchDelayMs: number;
+    /** 本实例的名字，多实例时每个实例必须不同、重启后不变。留空读环境变量 DSH_SERVE_INSTANCE */
+    instance?: string;
+    /** 正在回答的会话，每次写入后写入权再保留多久；期间别的实例接管不了。回答结束就释放，这个时长只兜底进程崩溃 */
+    turnLeaseMs: number;
     /** 填 JSONL 会话目录时，启动时把 PG 里还没有的会话搬进来 */
     importJsonlRoot?: string;
 }
