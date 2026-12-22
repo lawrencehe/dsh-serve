@@ -105,6 +105,10 @@ dsh（DeepSeek Harness）是一个开源的 agent 运行时：agent loop、工�
 - 要带上 `git`、`openssh-client`（从私有 git 仓库装插件要用）和 `pnpm`（dsh 的插件管理器调它，缺了报 `spawn pnpm ENOENT`）。pnpm 版本跟 dsh 上游的 `packageManager` 字段。
 - 两个可选平台包很大，默认删掉：LibreOffice 套件（约 244 MB，网页端预览 Office 文件、转 PDF 用）、本地语音识别（约 32 MB）。缺了只是对应功能不可用。
 
+### 一个 Pod 一个实例
+
+用 StatefulSet：Pod 名固定（`<名字>-0` 起），直接当实例名，NAS 目录、写入权、路由表都认它；同名 Pod 不会同时有两个，正好满足「实例目录只能有一个写者」。每个 Pod 经 Headless Service 有固定域名，路由组件按它转发，登录代理固定连 0 号实例。节点失联时要人工确认后强制删 Pod，见 `deploy/README.md`「实例和 StatefulSet」。
+
 ### 启动
 
 - `dsh web` 不接受绑 `0.0.0.0`：绑 Pod IP；另起一个 `127.0.0.1` 的回环转发，`kubectl port-forward` 才能用。
@@ -343,7 +347,7 @@ session_events(
 | 旧写者再写 | 核对 `writer` 不符，`SessionOwnershipLostError`，和原来一样 |
 
 - **client-api 发现写入权已经不在**（`holdForTurn` 返回 `false`）：释放内存里的 Agent，重新从会话日志恢复，再答。恢复时被拒，说明别处正在回答，返回 `400 conversation_busy`。
-- **实例名** 取环境变量 `DSH_SERVE_INSTANCE`（或配置 `instance`），同名的总能接管：重启后的自己不用等到期。所以**连同一个库的每个实例必须不同名、重启后不变**，测试实例也一样。
+- **实例名** 取环境变量 `DSH_SERVE_INSTANCE`（或配置 `instance`；`deploy/` 的清单里它就是 Pod 名），同名的总能接管：重启后的自己不用等到期。所以**连同一个库的每个实例必须不同名、重启后不变**，测试实例也一样。
 - **没设实例名时等于没有租约**，后打开的生效，和 0.1.x 一样。不给每个进程随机取名，是因为那样单实例被强杀后，用户要等到期才能续聊。
 - 已知的边：一次工具调用超过 `turnLeaseMs` 没有任何事件写入，这段时间会话可以被接管，那一轮随后写入失败。
 - **从 0.1.x 升级**：启动时自动给 `sessions` 补两列，旧版本读写不受影响，可以退回。
@@ -415,7 +419,7 @@ client-api 的会话归属表 `client_api_conversations` 按版本号 `rev` 刷�
 
 | NAS 上 | 挂到容器里 | 谁写 |
 | --- | --- | --- |
-| `instances/<实例名>/` | `/data/dsh` | 只有这个实例：凭据、登记表、投影缓存、附件缓存、日志 |
+| `instances/<实例名>/`（实例名 = Pod 名） | `/data/dsh` | 只有这个实例：凭据、登记表、投影缓存、附件缓存、日志 |
 | `releases/<版本>/web`、`releases/<版本>/local-plugins` | `/data/dsh/profiles/web`、`/data/dsh/local-plugins` | 插件包和 profile，按版本 |
 | `shared/workspace/` | `/workspace` | 各实例共用，按用户分子目录 |
 | `shared/home/` | `/home/node` | 各实例共用 |
@@ -640,8 +644,8 @@ router_user_routes(
 - **实例登记用表不用配置**：加实例、停止接新用户、缩容都是改一行，路由组件不用重启。
 - **分配新用户**：在 `open` 的实例里选活跃用户最少的（相同时按实例名），`INSERT … SELECT … ON CONFLICT (user_id) DO NOTHING` 之后再读一次。两个副本同时遇到同一个新用户也只有一行，两边读回来的是同一个实例。**加实例只分新用户，老用户不动**；不用「用户 id 取余数」。
 - **缓存**：只缓存 `active` 的路由，默认 10 秒。迁移靠 `moving` 状态加「等一个缓存周期」让所有副本都看到。过期的条目不删，库断开时拿来用。
-- **实例地址**：`DSH_SERVE_ROUTER_INSTANCE_URL` 是模板，`{instance}` 换成实例名（StatefulSet 的 Headless Service：`http://{instance}.<服务>.<命名空间>.svc.cluster.local:<端口>`）；`DSH_SERVE_ROUTER_INSTANCE_URLS` 是固定地址表（JSON），优先于模板。单实例阶段 dsh 还是 Deployment + 普通 Service 时，用地址表把实例名指到那个 Service。
-- **实例改名**：`route.sh rename <旧名> <新名>` 在一个事务里把实例登记和上面的用户一起换成新名字，状态、容量不变；新名字已被占用时拒绝。用在单实例阶段起的名字要换成 StatefulSet 的 Pod 名时。路由副本缓存里的旧名字最多再用一个缓存周期（库断开时更久），所以**改名前路由组件的实例地址要新旧名字都认得**（固定地址表里两个都写，指向同一个实例），确认日志里没有请求再走旧名字后再去掉旧的。
+- **实例地址**：`DSH_SERVE_ROUTER_INSTANCE_URL` 是模板，`{instance}` 换成实例名（StatefulSet 的 Headless Service：`http://{instance}.<服务>.<命名空间>.svc.cluster.local:<端口>`）；`DSH_SERVE_ROUTER_INSTANCE_URLS` 是固定地址表（JSON），优先于模板。`deploy/` 的清单默认用模板；实例不是 StatefulSet 部署的时候用地址表。
+- **实例改名**：`route.sh rename <旧名> <新名>` 在一个事务里把实例登记和上面的用户一起换成新名字，状态、容量不变；新名字已被占用时拒绝。用在以前起的名字要换成 StatefulSet 的 Pod 名时（完整步骤见 `deploy/README.md`「实例和 StatefulSet」）。路由副本缓存里的旧名字最多再用一个缓存周期（库断开时更久），所以**改名前路由组件的实例地址要新旧名字都认得**（固定地址表里两个都写，指向同一个实例），确认日志里没有请求再走旧名字后再去掉旧的。
 - **第一次上线前要回填**：`route.sh backfill <实例>` 把 `client_api_conversations` 里已有的用户登记到当前实例（`last_seen_at` 取他最近一次会话更新时间）。否则以后开第二个实例时，老用户会被当成新用户分走。
 
 ### 容量
@@ -734,7 +738,7 @@ router_user_routes(
 
 ### 验证程度和没做的
 
-- 路由组件过了单元测试和上面的题目（本机和 CI）。镜像按 `deploy/router/Dockerfile` 构建、在一个项目的集群上以单实例加固定地址表的形态部署并接过流量（2 副本）。**`render.sh` 渲染出的清单本身未验证**：那次用的是按模板手工展开的清单（该项目的 Secret 名和模板默认的不同）；实例地址模板（StatefulSet + Headless Service）的形态也还没部署过。
+- 路由组件过了单元测试和上面的题目（本机和 CI）。镜像按 `deploy/router/Dockerfile` 构建、在一个项目的集群上以单实例加固定地址表的形态部署并接过流量（2 副本）。**`render.sh` 渲染出的清单本身未验证**：那次用的是按模板手工展开的清单（该项目的 Secret 名和模板默认的不同）；实例地址模板（StatefulSet + Headless Service）在一个项目的测试环境里跑过：从 Deployment 换成 StatefulSet、改名、回退、坏版本恢复、Pod 重建后经 Headless 域名恢复都通过，单实例；同样是手工展开的清单。
 - **没压测**：按第十四节，10 个实例约 500 条同时在流的 SSE；路由组件只做转发，预期余量很大，但没有实测。要对比「直连 dsh」和「经路由组件」的首字耗时和吞吐，再用假上游压到几千条并发 SSE。
 - 不做的：实例挂了由别的实例接管（v1 等它原地重建）；自动扩容（v1 由人按告警操作）；按用户限流。
 - 路由组件信任 `X-User-Id`，所以能访问它的只能是网关：只在集群内可达，不建公网入口；能用 NetworkPolicy 就只放行网关。集群内仍可以绕过它直连某个实例的 `/v1`，和以前一样靠 Bearer key 挡。
@@ -743,7 +747,7 @@ router_user_routes(
 
 | 事项 | 说明 |
 | --- | --- |
-| **多容器** | 路由组件（第十六节）已在一个项目的集群上以单实例形态部署；**两个以上 dsh 实例只在题目里跑过，没在真实集群上开过**。开第二个实例前还要做：① 工作台打开的 Agent 没有释放方法，写入权丢失后用户在这个实例上会一直失败直到重启；② 路由组件：过期缓存不删，库短暂不通时会把已迁走的用户转回旧实例；`cancel-move` 拦不住正在等待的 `move`；`move` 没处理 SIGHUP，断线后用户一直 503（**修好前不要对真实用户执行 `move`**）；③ client-api 校验 `X-User-Id` 和请求体的 `user` 一致；④ 会话归属表的并发写：两个实例同时改同一会话（改名、反馈、删除）时后写的整条覆盖，要改成比较交换；⑤ 容量告警能通知到人；⑥ 一键装插件脚本（多容器时不能各在各的网页上装）；⑦ 多个实例用 StatefulSet，Pod 名固定对应实例名 |
+| **多容器** | 路由组件（第十六节）已在一个项目的集群上以单实例形态部署；**两个以上 dsh 实例只在题目里跑过，没在真实集群上开过**。开第二个实例前还要做：① 工作台打开的 Agent 没有释放方法，写入权丢失后用户在这个实例上会一直失败直到重启；② 路由组件：过期缓存不删，库短暂不通时会把已迁走的用户转回旧实例；`cancel-move` 拦不住正在等待的 `move`；`move` 没处理 SIGHUP，断线后用户一直 503（**修好前不要对真实用户执行 `move`**）；③ client-api 校验 `X-User-Id` 和请求体的 `user` 一致；④ 会话归属表的并发写：两个实例同时改同一会话（改名、反馈、删除）时后写的整条覆盖，要改成比较交换；⑤ 容量告警能通知到人；⑥ 一键装插件脚本（多容器时不能各在各的网页上装）。清单已经是 StatefulSet，Pod 名就是实例名，前置项做完后加副本即可 |
 | **面向 C 端开放前** | 用户之间的隔离（工作区不是权限）、身份可信（共用一个 Bearer key）、可用性（无接管）、发布不中断（装插件要重启）、按用户的限流和配额 |
 | 投影缓存内存 | 见第十节，对策未实施 |
 | 附件清理 | 只增不减；相同内容多人共用一个对象，不能直接按用户删 |
@@ -771,7 +775,7 @@ router_user_routes(
 2. **镜像**：`deploy/build.sh <dsh 版本>`。
 3. **填参数**：复制 `deploy/env.example` 和 `deploy/secrets.env.example`，填命名空间、名字、域名、镜像、NAS、PG、对象存储和各个密钥。`deploy/render.sh` 渲染清单（缺变量会报错，不会渲染出空值）。
 4. **建 Secret**：`deploy/secrets.sh` 按密钥文件建好模型 key、PG 口令、对象存储密钥、client-api 的 Bearer key、登录代理的两个 key、插件仓库的 deploy key，以及部署补丁的 ConfigMap。
-5. **应用**：NAS 的 PV / PVC → dsh 的 Deployment 和 Service → 登录代理 → Ingress。过一遍第五节的检查清单。
+5. **应用**：NAS 的 PV / PVC → dsh 的 StatefulSet 和两个 Service → 登录代理 → Ingress。过一遍第五节的检查清单。
 6. **装服务化插件**（按顺序）：`session-postgres` → `attachment-oss` → `client-api` → `proxy-auth` → `ops-log`，联调时加 `component-debug`。重启一次，然后 `deploy/plugin-release.sh adopt` 把这个首次版本登记下来。
 7. **配模型**：登录工作台，「设置 → 模型」加提供商；能看图的模型声明图片输入。
 8. **装业务插件**，把 client-api 的 `agentPreset` 配成入口 preset，重启。

@@ -2,7 +2,7 @@
 # 构建 dsh 镜像并推到镜像仓库。在能访问基础镜像仓库和 npm 源的机器上跑；先自己 docker login 好推送地址。
 #   build.sh               构建并推送 DSH_SERVE_IMAGE_PUSH
 #   build.sh --no-push     只构建
-#   build.sh --deploy      推完后重启 dsh（Deployment 副本数为 0 时只推不重启）；会中断服务约 1 分钟
+#   build.sh --deploy      推完后重启 dsh（副本数为 0 时只推不重启）；会中断服务约 1 分钟
 # 版本、基础镜像、npm 源、要删的可选包、容器内路径都读环境文件（见 env.example）。
 # 构建机和集群的 CPU 架构不同（如 arm64 构建 amd64）时，模拟构建很慢，尽量换同架构的构建机。
 # 构建机推镜像仓库太慢（跨境等）时，自行加一层中转：docker save 到集群同地域的机器上 docker load 再推。本脚本不含这条链路。
@@ -32,8 +32,8 @@ if [ "$PUSH" = 1 ]; then echo "[2/3] 推送"; docker push "$DSH_SERVE_IMAGE_PUSH
 if [ "$DEPLOY" = 1 ]; then
   need DSH_SERVE_NAMESPACE DSH_SERVE_DEPLOY
   echo "[3/3] 重启 $DSH_SERVE_NAMESPACE/$DSH_SERVE_DEPLOY"
-  r=$(K get deploy "$DSH_SERVE_DEPLOY" -o jsonpath='{.spec.replicas}')
+  r=$(K get sts "$DSH_SERVE_DEPLOY" -o jsonpath='{.spec.replicas}')
   if [ "${r:-0}" -gt 0 ]; then
-    K rollout restart "deploy/$DSH_SERVE_DEPLOY" && K rollout status "deploy/$DSH_SERVE_DEPLOY" --timeout=10m
-  else echo "  Deployment 副本数为 0，只推镜像不重启"; fi
+    K rollout restart "sts/$DSH_SERVE_DEPLOY" && K rollout status "sts/$DSH_SERVE_DEPLOY" --timeout=10m
+  else echo "  副本数为 0，只推镜像不重启"; fi
 else echo "[3/3] 未加 --deploy，不重启；清单里 imagePullPolicy 是 Always，下次重启即用新镜像"; fi

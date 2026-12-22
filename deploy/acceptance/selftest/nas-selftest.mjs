@@ -1,6 +1,6 @@
 // NAS 文件操作自测：属主、权限、硬链接、改名、落盘。只在参数给的目录下建一个临时子目录，跑完删掉。
 // 在挂着 NAS 的容器里跑；不给参数就测 $DSH_HOME：
-//   kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/nas-selftest.mjs
+//   kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/nas-selftest.mjs
 // 这些操作 dsh 都会用到：对数据目录 chmod 700（存附件前）、凭据文件 600、硬链接和改名（原子写）、fsync。
 import { mkdtemp, chmod, stat, open, link, rename, readFile, writeFile, rm, symlink, readlink } from 'node:fs/promises';
 import { join } from 'node:path';

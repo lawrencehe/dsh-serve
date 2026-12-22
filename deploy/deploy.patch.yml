@@ -1,4 +1,4 @@
-# 部署方补丁：经 ConfigMap <Deployment 名>-patch 挂到 /etc/dsh/deploy.patch.yml，入口脚本用 --patch 叠加在 profile 之后。
+# 部署方补丁：经 ConfigMap <dsh 名>-patch 挂到 /etc/dsh/deploy.patch.yml，入口脚本用 --patch 叠加在 profile 之后。
 # 网页端「设置 → 模型」写的是数据目录里的 $DSH_HOME/profiles/web/cordis.patch.yml，和这里并列、互不覆盖。
 # 写在这里的配置优先级高于网页设置，网页端改不了（保存时报 overridden by a home patch or command-line overlay），
 # 所以这里只放要锁定的。**模型提供商不要放这里**：放了之后网页上连「输入类型 → 图片」都勾不了；提供商在网页上加，或直接写进

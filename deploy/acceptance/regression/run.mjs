@@ -38,7 +38,7 @@ const OSS_HOST = new URL(/^https?:/.test(OSS_PUBLIC) ? OSS_PUBLIC : 'https://' +
 const exec = promisify(execFile)
 const run = async (cmd, args, o = {}) => (await exec(cmd, args, { encoding: 'utf8', maxBuffer: 64 << 20, timeout: 60000, ...o })).stdout
 const kubectl = (...a) => run('kubectl', ['-n', NS, ...a])
-const sh = (s) => kubectl('exec', 'deploy/' + DEPLOY, '-c', 'dsh', '--', 'sh', '-c', s)
+const sh = (s) => kubectl('exec', 'sts/' + DEPLOY, '-c', 'dsh', '--', 'sh', '-c', s)
 const lit = (s) => "'" + String(s).replaceAll("'", "''") + "'"
 const sql = async (q) => (await run('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-h', PG_HOST, '-p', PG_PORT, '-U', PG_USER, '-d', PG_DB, '-qAtc', q],
   { env: { PATH: process.env.PATH, PGPASSWORD: PG_PASSWORD } })).trim()

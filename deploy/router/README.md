@@ -25,7 +25,7 @@ deploy/router/route.sh list
 # 5. 业务网关的 client-api 地址改成 http://<路由组件 Service>.<命名空间>.svc.cluster.local/v1
 ```
 
-单实例阶段 dsh 还是 Deployment：`DSH_SERVE_ROUTER_INSTANCE_URLS` 填 `{"<实例名>":"http://<dsh Service>.<命名空间>.svc.cluster.local"}`，实例名和 `DSH_SERVE_INSTANCE` 一致。改成 StatefulSet 后改用 `DSH_SERVE_ROUTER_INSTANCE_URL=http://{instance}.<Headless Service>.<命名空间>.svc.cluster.local:<端口>`，实例名就是 Pod 名。单实例阶段起的名字和 Pod 名不一样时：先在固定地址表里加上新名字（和旧名字指向同一个实例）、重启路由组件，再 `route.sh rename <旧名> <新名>`，确认日志里没有请求再走旧名字后去掉旧的。
+实例地址默认用模板 `DSH_SERVE_ROUTER_INSTANCE_URL=http://{instance}.<dsh 名>-headless.<命名空间>.svc.cluster.local:<端口>`，实例名就是 Pod 名（`<dsh 名>-0` 起），单实例时也一样。实例不是本仓库的 StatefulSet 部署的，用固定地址表 `DSH_SERVE_ROUTER_INSTANCE_URLS`（优先于模板）。给实例改名：先在固定地址表里把新旧名字都写上（指向同一个实例）、重启路由组件，再 `route.sh rename <旧名> <新名>`，确认日志里没有请求再走旧名字后去掉旧的；从 Deployment 换成 StatefulSet 的完整步骤见 [../README.md](../README.md)「实例和 StatefulSet」。
 
 回退：网关地址改回 dsh 的 Service。路由表留着不影响。
 
@@ -47,5 +47,3 @@ deploy/router/route.sh list
 | `backfill <实例>` | 把 `client_api_conversations` 里已有、还没有路由的用户登记到该实例，可以重复跑 |
 
 **加实例**：StatefulSet 副本数加一，等新实例就绪，再 `route.sh add <新实例>`。**缩容**：`drain` → 逐个 `move` 用户 → 减副本 → `remove`。
-
-**已知问题**：把用户迁回一个**最近处理过他会话**的实例（迁走后不到 client-api 的 `idleReleaseMs`，默认 10 分钟），续聊那个会话会返回 500 `write ownership was lost`，要等原实例把会话从内存释放（或重启）后才恢复。原因和计划见 docs/DSH-Serve.md 第十六节「迁移用户」。

@@ -56,8 +56,9 @@ spec:
             - {name: http, containerPort: ${DSH_SERVE_WEB_AUTH_PORT}, protocol: TCP}
           env:
             - {name: PORT, value: "${DSH_SERVE_WEB_AUTH_PORT}"}
-            - {name: UPSTREAM_HOST, value: "${DSH_SERVE_DEPLOY}.${DSH_SERVE_NAMESPACE}.svc.cluster.local"}
-            - {name: UPSTREAM_PORT, value: "80"}
+            # 固定连 0 号实例，不用普通 Service：有第二个实例后，普通 Service 会把工作台的请求随机分到各实例
+            - {name: UPSTREAM_HOST, value: "${DSH_SERVE_DEPLOY}-0.${DSH_SERVE_DEPLOY}-headless.${DSH_SERVE_NAMESPACE}.svc.cluster.local"}
+            - {name: UPSTREAM_PORT, value: "${DSH_SERVE_PORT}"}
             - {name: USERS_FILE, value: /etc/dsh-web-auth/users.json}
             - {name: SESSION_DAYS, value: "${DSH_SERVE_WEB_AUTH_SESSION_DAYS}"}
             - {name: LOGIN_TITLE, value: "${DSH_SERVE_WEB_AUTH_TITLE}"}

@@ -6,20 +6,22 @@
 #   nas-migrate.sh sync          拷一遍（dsh 可以照常运行；可以多跑几次缩短最后的停机）
 #   nas-migrate.sh cutover       停 dsh → 补拷并逐个文件校验 SHA-256 → 应用新清单；任一步失败就按停机前导出的旧 Deployment 拉起来
 #   nas-migrate.sh down          删搬运 Pod
-# 回退：旧 Deployment 导出在 deploy/out/pre-migrate-deploy.json，kubectl apply -f 它。旧卷不要急着删，回退靠它；
+# 旧部署按 Deployment 处理，切换后留着、副本数为 0（同名的 StatefulSet 是另一种资源，不冲突），稳定后自己删。
+# 回退：先删新的 StatefulSet 并等 Pod 消失，再 kubectl apply -f deploy/out/pre-migrate-deploy.json（停机前导出的旧 Deployment）。旧卷不要急着删，回退靠它；
 # 切换之后新装的插件、改的配置、工作区新文件不在旧卷上，回退后要手工补。
 # 要 kubectl、jq。
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/env.sh
 . "$HERE/lib/env.sh"
-need DSH_SERVE_NAMESPACE DSH_SERVE_DEPLOY DSH_SERVE_IMAGE_PULL_SECRET DSH_SERVE_NAS_PV DSH_SERVE_NAS_SUBDIR DSH_SERVE_INSTANCE DSH_SERVE_RELEASE \
+need DSH_SERVE_NAMESPACE DSH_SERVE_DEPLOY DSH_SERVE_IMAGE_PULL_SECRET DSH_SERVE_NAS_PV DSH_SERVE_NAS_SUBDIR DSH_SERVE_RELEASE \
      DSH_SERVE_OLD_PVC DSH_SERVE_OLD_SUBPATH_DSH_HOME DSH_SERVE_OLD_SUBPATH_WORKSPACE DSH_SERVE_OLD_SUBPATH_USER_HOME
 NS=$DSH_SERVE_NAMESPACE; DEP=$DSH_SERVE_DEPLOY; POD=$DEP-nas-migrate; REL=$DSH_SERVE_RELEASE; SUB=$DSH_SERVE_NAS_SUBDIR
+INST=$DEP-0   # 新清单是 StatefulSet，旧数据给 0 号实例
 NEW="$HERE/out/k8s.yaml"; SAVED="$HERE/out/pre-migrate-deploy.json"
-sync() { K exec -i "$POD" -c c -- node --input-type=module - "$SUB" "$DSH_SERVE_INSTANCE" "$REL" "$DSH_SERVE_OLD_SUBPATH_DSH_HOME" "$DSH_SERVE_OLD_SUBPATH_WORKSPACE" "$DSH_SERVE_OLD_SUBPATH_USER_HOME" "${DSH_SERVE_MIGRATE_SKIP:-}" "$@" < "$HERE/nas-sync.mjs"; }
+sync() { K exec -i "$POD" -c c -- node --input-type=module - "$SUB" "$INST" "$REL" "$DSH_SERVE_OLD_SUBPATH_DSH_HOME" "$DSH_SERVE_OLD_SUBPATH_WORKSPACE" "$DSH_SERVE_OLD_SUBPATH_USER_HOME" "${DSH_SERVE_MIGRATE_SKIP:-}" "$@" < "$HERE/nas-sync.mjs"; }
 # 线上已经在用 NAS 时，再同步会用旧卷的数据覆盖 NAS、删掉新文件
-case "${1:-}" in up|sync|cutover) if K get deploy "$DEP" -o yaml | grep -q "claimName: $DSH_SERVE_NAS_PV\$"; then die '线上已经在用 NAS，拒绝执行'; fi ;; esac
+case "${1:-}" in up|sync|cutover) if K get sts "$DEP" >/dev/null 2>&1 || K get deploy "$DEP" -o yaml | grep -q "claimName: $DSH_SERVE_NAS_PV\$"; then die '线上已经在用 NAS 或已经是 StatefulSet，拒绝执行'; fi ;; esac
 case "${1:-}" in
 up)
   NODE=$(K get pod -l app="$DEP" -o jsonpath='{.items[0].spec.nodeName}'); IMAGE=$(K get deploy "$DEP" -o jsonpath='{.spec.template.spec.containers[0].image}')
@@ -40,7 +42,7 @@ spec:
   initContainers:
     - name: own
       image: $IMAGE
-      command: ["sh", "-c", "cd /nas && mkdir -p instances/$DSH_SERVE_INSTANCE releases/$REL shared/workspace shared/home && chown 1000:1000 instances/$DSH_SERVE_INSTANCE releases/$REL shared/workspace shared/home"]
+      command: ["sh", "-c", "cd /nas && mkdir -p instances/$INST releases/$REL shared/workspace shared/home && chown 1000:1000 instances/$INST releases/$REL shared/workspace shared/home"]
       securityContext: {runAsUser: 0, runAsNonRoot: false, allowPrivilegeEscalation: false, capabilities: {drop: [ALL], add: [CHOWN]}}
       resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 100m, memory: 64Mi}}
       volumeMounts: [{name: nas, mountPath: /nas, subPath: $SUB}]
@@ -65,13 +67,13 @@ cutover)
   # 导出停机前的 Deployment，失败时按它拉起来
   K get deploy "$DEP" -o json | jq 'del(.status, .metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields, .metadata.annotations["deployment.kubernetes.io/revision"])' > "$SAVED"
   grep -q "\"claimName\": \"$DSH_SERVE_OLD_PVC\"" "$SAVED" || die "线上的 Deployment 挂的不是旧卷 $DSH_SERVE_OLD_PVC"
-  back() { trap - ERR INT TERM; echo "$(now) ⚠️ 失败，按停机前的清单拉起旧卷版" >&2; kubectl apply -f "$SAVED"; K rollout status "deploy/$DEP" --timeout=300s; exit 1; }
+  back() { trap - ERR INT TERM; echo "$(now) ⚠️ 失败，按停机前的清单拉起旧卷版" >&2; K delete sts "$DEP" --ignore-not-found || true; K wait pod "$INST" --for=delete --timeout=120s || true; kubectl apply -f "$SAVED"; K rollout status "deploy/$DEP" --timeout=300s; exit 1; }
   T=$SECONDS; echo "$(now) 停 dsh"; trap back ERR INT TERM
   K scale "deploy/$DEP" --replicas=0; K wait pod -l app="$DEP" --for=delete --timeout=120s
   echo "$(now) 已停，补拷并校验"; sync verify
   K exec "$POD" -c c -- sh -c 'echo "{\"from\":\"\",\"by\":\"nas-migrate\"}" > "/nas/releases/$1/release.json" && touch "/nas/releases/$1/.complete"' _ "$REL"
-  echo "$(now) 应用 NAS 清单"; kubectl apply -f "$NEW"; K rollout status "deploy/$DEP" --timeout=300s
+  echo "$(now) 应用 NAS 清单"; kubectl apply -f "$NEW"; K rollout status "sts/$DEP" --timeout=300s
   trap - ERR INT TERM; echo "$(now) 就绪，中断约 $((SECONDS-T)) 秒" ;;
 down) K delete pod "$POD" --ignore-not-found --grace-period=1 ;;
-*) sed -n 2,11p "$0"; exit 2 ;;
+*) sed -n 2,12p "$0"; exit 2 ;;
 esac

@@ -5,7 +5,7 @@
 别的项目拿到这个目录，填一份环境文件，就能部署出同样的一套。存储和入口以阿里云（NAS、OSS、ALB Ingress）为例，都已参数化；换别的云时改 `env` 里的 CSI 驱动、挂载参数、端点和 `ingress.yaml.tpl` 的 annotations。
 
 ```
-浏览器 ──> Ingress ──> 登录代理（web-auth/）──> dsh 容器（单副本）
+浏览器 ──> Ingress ──> 登录代理（web-auth/）──> dsh 容器（0 号实例）
                         │ 没登录：登录页             ├─ 插件 proxy-auth：只认带信任头的请求（owner）
                         │ 登录后：转发并加信任头      ├─ 插件 client-api：/v1/*，Bearer key
                         └ /v1/：403                  ├─ 插件 session-postgres → PG
@@ -43,7 +43,7 @@ kubectl apply -f deploy/out/ingress.yaml            # 再给域名加一条指�
 deploy/plugin-release.sh adopt
 
 # 7. 检查（见 deploy/acceptance/README.md）
-kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
+kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
 ```
 
 所有脚本开头都 source 同一份环境文件（`lib/env.sh`）：默认 `deploy/env`，换别的用 `DSH_SERVE_ENV=<路径>`；密钥文件默认是环境文件同目录的 `secrets.env`，换别的用 `DSH_SERVE_SECRETS_ENV=<路径>`。一个仓库管多套环境时，每套一份环境文件。
@@ -63,6 +63,25 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 5. **改完当天把环境文件和模板同步出去**：别人用旧的发布，会把线上的修复覆盖掉。尤其是 `DSH_SERVE_SESSION_PG_HOST`、`DSH_SERVE_ATTACHMENT_OSS_BUCKET` 这两个总开关和 `DSH_SERVE_RELEASE`。
 6. **节点磁盘**：镜像约 1.2 GB（加回可选包约 1.6 GB）。换更大的镜像前先算节点磁盘余量，离驱逐阈值要有富余。
 
+## 实例和 StatefulSet
+
+- 一个 Pod 是一个实例，**实例名就是 Pod 名**（`<dsh 名>-0`、`<dsh 名>-1`…）：NAS 目录 `instances/<Pod 名>/`、会话写入权（`DSH_SERVE_INSTANCE`）、路由表里登记的名字都是它，重启、换节点都不变。
+- 两个 Service：`<dsh 名>`（80，落到任意实例，单实例时给网关和自检用）和 Headless Service `<dsh 名>-headless`。后者给每个 Pod 固定域名 `<Pod 名>.<dsh 名>-headless.<命名空间>.svc.cluster.local:<dsh 端口>`，**要带容器端口**（Headless 不做端口转换）。路由组件和登录代理用它；登录代理固定连 0 号实例。
+- 起不来时怎么退：重新 `apply` 旧清单即可，坏 Pod 会被自动换掉（`podManagementPolicy: Parallel`；默认的 `OrderedReady` 要先手工删坏 Pod）。
+- **节点失联时不会自动在别处重建**：K8S 不能确定旧 Pod 已停，会一直等。确认节点真的停了，再 `kubectl -n <命名空间> delete pod <Pod 名> --force --grace-period=0`；节点其实还活着时这么做会有两个进程写同一个实例目录。
+- 加副本之前先看 [docs/DSH-Serve.md](../docs/DSH-Serve.md) 第十七节「多容器」列的前置项。
+
+**从以前的 Deployment 版清单换过来**（以前实例名是环境文件里的 `DSH_SERVE_INSTANCE`，现在是 Pod 名）。要停一次服务；旧的 Deployment 留到稳定后再删，**删掉它之前不要加第二个副本**（以前的实例名如果是 `<dsh 名>-1`，正好和第二个 Pod 重名）：
+
+1. 路由组件的固定地址表里新旧实例名都写上，重启它。
+2. 旧 Deployment 缩到 0，**等 Pod 消失**。
+3. 会话库里执行 `update sessions set active_until = null where writer_instance = '<旧实例名>'`：正在回答时被停掉的会话还占着写入权，改名后不再是「同名重启」，不清的话要等到期（最长 300 秒）才能续聊。
+4. NAS 上把 `instances/<旧实例名>` 改名成 `instances/<dsh 名>-0`。
+5. `apply` 新清单，等就绪；`route.sh rename <旧实例名> <dsh 名>-0`。
+6. 路由组件改用 `DSH_SERVE_ROUTER_INSTANCE_URL` 模板，登录代理重新渲染后 `apply`。
+
+回退按相反的顺序做，第 3 步换成新实例名。环境文件里的 `DSH_SERVE_INSTANCE` 已经没用，删掉。
+
 ## 每个文件做什么
 
 | 文件 | 作用 |
@@ -74,7 +93,7 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 | `entrypoint.sh` | `dsh web` 绑 `POD_IP`（dsh 不接受 `0.0.0.0`）；另起一个 `127.0.0.1` 回环转发，让 `kubectl port-forward` 能用；叠加 `/etc/dsh/*.patch.yml`；`DSH_TRUSTED_HOSTS` 转成 `--trusted-host` |
 | `build.sh` | `docker build` + `docker push`，可选 `--deploy` 重启 |
 | `deploy.patch.yml` | 部署方补丁（锁定的配置）：默认模型（示例，要自己填）、关掉外发插件、Git 超时、Cookie 有效期 |
-| `k8s.yaml.tpl` | dsh 的 Service + Deployment |
+| `k8s.yaml.tpl` | dsh 的 Service + Headless Service + StatefulSet（Pod 名 = 实例名，`<dsh 名>-0` 起） |
 | `nas.yaml.tpl` | NAS 的静态 PV + PVC |
 | `ingress.yaml.tpl` | 公网入口，后端是登录代理；回滚 `kubectl delete -f deploy/out/ingress.yaml` |
 | `secrets.sh` | 建 / 更新 dsh 容器用的 Secret 和补丁 ConfigMap |
@@ -97,8 +116,8 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 
 | 项 | 位置 |
 | --- | --- |
-| 默认模型、关外发插件（锁定，网页改不了） | `deploy.patch.yml` → ConfigMap `<Deployment 名>-patch` → 挂到 `/etc/dsh/`，入口脚本 `--patch` 叠加 |
-| 模型 key | 密钥文件的 `DSH_SERVE_LLM_API_KEY` → Secret `<Deployment 名>-llm` → 容器环境变量（名字是 `DSH_SERVE_LLM_KEY_ENV`，提供商配置里用 `apiKeyEnv` 引用，不进任何配置文件） |
+| 默认模型、关外发插件（锁定，网页改不了） | `deploy.patch.yml` → ConfigMap `<dsh 名>-patch` → 挂到 `/etc/dsh/`，入口脚本 `--patch` 叠加 |
+| 模型 key | 密钥文件的 `DSH_SERVE_LLM_API_KEY` → Secret `<dsh 名>-llm` → 容器环境变量（名字是 `DSH_SERVE_LLM_KEY_ENV`，提供商配置里用 `apiKeyEnv` 引用，不进任何配置文件） |
 | 模型提供商 | NAS 上的 `$DSH_HOME/profiles/web/cordis.patch.yml`，网页「设置 → 模型」直接改，保存即生效，重启不丢 |
 
 - **提供商不要写进 `deploy.patch.yml`**：启动参数 `--patch` 优先级高于网页设置，写进去网页上就改不了，保存时报 `Configuration for "…" is overridden by a home patch or command-line overlay`。
@@ -121,9 +140,9 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 
 ```bash
 # 改了 deploy.patch.yml：先在 Pod 里 dsh --profile web --patch <文件> --dump-config 验证，再：
-deploy/secrets.sh patch && kubectl -n <命名空间> rollout restart deploy/<Deployment 名>
+deploy/secrets.sh patch && kubectl -n <命名空间> rollout restart sts/<dsh 名>
 # 换了模型 key（先改密钥文件）：
-deploy/secrets.sh llm && kubectl -n <命名空间> rollout restart deploy/<Deployment 名>
+deploy/secrets.sh llm && kubectl -n <命名空间> rollout restart sts/<dsh 名>
 ```
 
 - `--patch` 必须写在 `--host` 等 web 专用参数**之前**，否则报 `unknown option '--patch'`、容器起不来（`entrypoint.sh` 已经按这个顺序写，改它时注意）。
@@ -158,7 +177,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 插件 `session-postgres`（会话）和 `client-api`（会话索引、附件归属）用同一个库。
 
 - 开关是 `DSH_SERVE_SESSION_PG_HOST`：清单里去掉它并重启，就退回文件存储，而切换之后的新会话和新消息不会回到文件。所以**不要用缺这一段的旧清单发布**。
-- 口令在 Secret `<Deployment 名>-session-pg`；库账号换密码时 `deploy/secrets.sh session-pg` 再重启。变量名里的 `PASSWORD` 不能改：dsh 靠这个字样在起 shell 等子进程时滤掉它。
+- 口令在 Secret `<dsh 名>-session-pg`；库账号换密码时 `deploy/secrets.sh session-pg` 再重启。变量名里的 `PASSWORD` 不能改：dsh 靠这个字样在起 shell 等子进程时滤掉它。
 - 在库里删会话不要直接删行：运行中的 dsh 察觉不到，要重启才消失。用标记删除并更新 `rev`。
 - 已有文件会话要搬进 PG：临时加环境变量 `DSH_SERVE_SESSION_PG_IMPORT=1` 启动一次（只读旧文件，可重复），搬完去掉。
 - 排错看 NAS 上的运维日志 `$DSH_HOME/logs/ops-<日期>.jsonl`（插件 ops-log）：插件日志（含导入结果、连不上库的告警）只写在这里，`kubectl logs` 里没有。
@@ -169,7 +188,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 插件 `attachment-oss`：附件以私有桶为准，NAS 上的 `$DSH_HOME/attachments` 只做缓存。
 
 - 开关是 `DSH_SERVE_ATTACHMENT_OSS_BUCKET`：去掉并重启即退回只存 NAS，所以同样**不要用旧清单发布**。`_REGION`、`_ENDPOINT`、`_PUBLIC_ENDPOINT` 都必填：服务端走 `_ENDPOINT`（尽量内网），给浏览器的签名地址用 `_PUBLIC_ENDPOINT`。
-- 密钥在 Secret `<Deployment 名>-attachment-oss`。**只给这一个桶的读写权限**：能用 dsh 终端的人可以从 `/proc/<pid>/environ` 读到容器环境变量（dsh 只在起子进程时滤掉它们），库口令、桶密钥、接口 key 都在其中。账号开给更多人之前重新评估。
+- 密钥在 Secret `<dsh 名>-attachment-oss`。**只给这一个桶的读写权限**：能用 dsh 终端的人可以从 `/proc/<pid>/environ` 读到容器环境变量（dsh 只在起子进程时滤掉它们），库口令、桶密钥、接口 key 都在其中。账号开给更多人之前重新评估。
 - 已有本地附件要搬进桶：临时加 `DSH_SERVE_ATTACHMENT_OSS_IMPORT=1` 启动一次，搬完去掉。
 - 自测：`deploy/acceptance/selftest/attachment-oss-selftest.mjs`。
 
@@ -181,7 +200,7 @@ dsh 从 Git 仓库按「提交号 + 子目录」装插件。把本仓库（或�
 ssh-keygen -t ed25519 -N '' -f <私钥文件>                 # 公钥加到仓库的 Deploy keys，不开写权限
 ssh-keyscan <Git 主机> > <known_hosts 文件>               # 拿到后和 Git 主机公布的指纹核对
 deploy/secrets.sh git                                    # 建 Secret，挂到 /etc/dsh-git/；换 key 后重跑，不用重启
-kubectl -n <命名空间> exec deploy/<Deployment 名> -c dsh -- git ls-remote <仓库的 ssh 地址>   # 自检
+kubectl -n <命名空间> exec sts/<dsh 名> -c dsh -- git ls-remote <仓库的 ssh 地址>   # 自检
 ```
 
 - 环境变量 `GIT_SSH_COMMAND` 指定只用这把 key、只信挂进来的主机公钥。这个变量名不含 KEY / TOKEN 等字样，dsh 起 pnpm / git 子进程时不会滤掉；带这些字样的环境变量会被 dsh 去掉。
@@ -190,9 +209,9 @@ kubectl -n <命名空间> exec deploy/<Deployment 名> -c dsh -- git ls-remote <
 首次安装（按仓库根 `package.json` 的 `dshServe.installOrder` 顺序，`<提交号>` 为完整 40 位）：
 
 ```bash
-kubectl -n <命名空间> exec deploy/<Deployment 名> -c dsh -- sh -c \
+kubectl -n <命名空间> exec sts/<dsh 名> -c dsh -- sh -c \
   'cd /tmp && dsh plugin --profile web add "<DSH_SERVE_PLUGIN_REPO>#<提交号>&path:/plugins/<目录>"'
-kubectl -n <命名空间> rollout restart deploy/<Deployment 名>   # 命令行装的，重启一次确保加载完整
+kubectl -n <命名空间> rollout restart sts/<dsh 名>   # 命令行装的，重启一次确保加载完整
 deploy/plugin-release.sh adopt                               # 把这个初始版本登记为「已完成」
 ```
 
@@ -217,13 +236,13 @@ deploy/plugin-release.sh switch <新版本>          # 先看差异
 deploy/plugin-release.sh switch <新版本> --yes    # 切换；之后把改过的环境文件同步给其他人
 ```
 
-要在测试环境里试这个脚本，另写一份环境文件（Deployment 名、NAS 子目录指向测试用的），用 `DSH_SERVE_ENV` 指过去。
+要在测试环境里试这个脚本，另写一份环境文件（dsh 名、NAS 子目录指向测试用的），用 `DSH_SERVE_ENV` 指过去。
 
 ### 研发自己重启 dsh
 
 ```bash
 # 安装 / 更新脚本（放在 NAS 上，重建 Pod 不丢）
-kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- sh -c \
+kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- sh -c \
   'mkdir -p "$DSH_HOME/bin" && cat > "$DSH_HOME/bin/restart-dsh.tmp" && chmod 755 "$DSH_HOME/bin/restart-dsh.tmp" && mv "$DSH_HOME/bin/restart-dsh.tmp" "$DSH_HOME/bin/restart-dsh"' < deploy/restart-dsh
 ```
 
@@ -240,7 +259,7 @@ kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- sh -c \
 dsh 自己的启动 token 登录仍在，只作应急（代理坏了、要绕开代理时）：
 
 ```bash
-kubectl -n <命名空间> port-forward svc/<Deployment 名> <dsh 端口>:80
+kubectl -n <命名空间> port-forward pod/<dsh 名>-0 <dsh 端口>
 deploy/login-url.sh --local       # 打开它给出的 http://localhost:<dsh 端口>/?token=<值>
 ```
 
@@ -250,14 +269,14 @@ deploy/login-url.sh --local       # 打开它给出的 http://localhost:<dsh 端
 
 ## 业务网关要满足什么
 
-业务网关（鉴权、限流、业务协议）各项目不同，不在本仓库里。它经**集群内 Service**（`http://<Deployment 名>.<命名空间>.svc.cluster.local`）调 client-api 的 `/v1/*`，公网的 `/v1/` 被登录代理挡掉。网关要做到四件事：
+业务网关（鉴权、限流、业务协议）各项目不同，不在本仓库里。它经**集群内 Service**（`http://<dsh 名>.<命名空间>.svc.cluster.local`）调 client-api 的 `/v1/*`，公网的 `/v1/` 被登录代理挡掉。网关要做到四件事：
 
 1. **带 Bearer key**：每个请求加 `Authorization: Bearer <DSH_SERVE_CLIENT_API_KEY>`。`/v1/*` 只靠这个 key；集群内谁都能连 Service，所以 key 只放在网关和 dsh 容器里（要更强的隔离就开 NetworkPolicy）。
 2. **注入 user**：用网关自己鉴权得到的用户标识覆盖请求里的 `user`（JSON 体或查询参数），不能信客户端传来的值。client-api 按它隔离会话、工作区和附件。
 3. **上传带 `X-User-Id`**：`POST /v1/files/upload`（multipart）的用户只认这个请求头，表单里的 `user` 会被忽略。
 4. **SSE 字节级透传**：流式回答不缓冲、不改写、不重新分帧（关掉响应缓冲和压缩，读到多少转多少），超时按长连接放宽；负载均衡的空闲超时也要够长。
 
-换接口 key：改密钥文件 → `deploy/secrets.sh client-api` → 网关和 dsh 容器都重启。自检（集群内，带 key 200、不带 401）：从网关 Pod 里 `curl -H "Authorization: Bearer <key>" http://<Deployment 名>.<命名空间>.svc.cluster.local/v1/parameters`。
+换接口 key：改密钥文件 → `deploy/secrets.sh client-api` → 网关和 dsh 容器都重启。自检（集群内，带 key 200、不带 401）：从网关 Pod 里 `curl -H "Authorization: Bearer <key>" http://<dsh 名>.<命名空间>.svc.cluster.local/v1/parameters`。
 
 ## 安全与限制
 

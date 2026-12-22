@@ -1,6 +1,6 @@
 // dsh 附件上传自测：改部署清单、换数据卷、升级 dsh 之后跑一次。失败退出码 1。
 // 在 dsh 容器里跑，只读容器自己的环境变量（DSH_HOME、DSH_PORT、POD_IP、DSH_PUBLIC_URL、DSH_SERVE_PROXY_KEY）：
-//   kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
+//   kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
 // 要求装了 proxy-auth 插件（靠信任头过鉴权）。
 // 在 dsh 容器里走真实上传接口传一张图片和一个文本文件。上传失败时 HTTP 仍是 200，所以判断返回内容里的 ok。
 // 会留下一个没有消息的空白会话；测试文件很小、按内容去重，反复运行不会增加。

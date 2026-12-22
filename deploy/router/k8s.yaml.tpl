@@ -4,7 +4,7 @@
 #
 # - 路由表在会话库（DSH_SERVE_SESSION_PG_*）里，表由路由组件启动时自动建；库口令和 Bearer key 用 dsh 容器那两个 Secret。
 # - 实例地址：DSH_SERVE_ROUTER_INSTANCE_URL 是模板（StatefulSet 的 Headless Service，{instance} 换成 Pod 名）；
-#   DSH_SERVE_ROUTER_INSTANCE_URLS 是固定地址表（JSON），单实例阶段 dsh 还是 Deployment 时用它把实例名指到 dsh 的 Service。两个至少填一个。
+#   DSH_SERVE_ROUTER_INSTANCE_URLS 是固定地址表（JSON），优先于模板，实例不是本仓库的 StatefulSet 部署的时候用。两个至少填一个。
 # - 停止时等在途的 SSE 结束：terminationGracePeriodSeconds 要大于 DSH_SERVE_ROUTER_SHUTDOWN_SECONDS。
 # - 管理用 ../router/route.sh（kubectl exec 进本 Deployment 跑 lib/admin.js）。
 # 未验证：本模板经 render.sh 渲染出的清单还没在真实集群上 apply 过（镜像部署过，那次的清单是手工展开的）。

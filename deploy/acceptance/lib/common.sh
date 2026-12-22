@@ -4,13 +4,13 @@
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/env.sh"
 
 # 被测 dsh 用的镜像：和线上同一个，现查
-live_image() { K get deploy "$DSH_SERVE_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}'; }
+live_image() { K get sts "$DSH_SERVE_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}'; }
 # 插件包名前缀（如 @dsh-serve/dsh-plugin-），读仓库根 package.json
 name_prefix() { node -p 'require(process.argv[1]).dshServe.namePrefix' "$DSH_SERVE_ROOT/package.json"; }
 
 # 把线上的插件目录（profiles/web、local-plugins）拷一份到本机目录 $1，不含手工备份和插件管理器日志
 pull_profile() {
-  K exec "deploy/$DSH_SERVE_DEPLOY" -c dsh -- tar -C "$DSH_SERVE_DSH_HOME" --exclude='.bak-*' --exclude='*.bak-*' --exclude=.plugin-manager -cf - profiles/web local-plugins | tar -C "$1" -xf -
+  K exec "sts/$DSH_SERVE_DEPLOY" -c dsh -- tar -C "$DSH_SERVE_DSH_HOME" --exclude='.bak-*' --exclude='*.bak-*' --exclude=.plugin-manager -cf - profiles/web local-plugins | tar -C "$1" -xf -
 }
 
 # 脱敏：sanitize_profile <cordis.patch.yml> <假模型地址，如 http://<假模型 Pod 的 IP>:8000/v1>

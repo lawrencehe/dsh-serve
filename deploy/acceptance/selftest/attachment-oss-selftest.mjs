@@ -1,6 +1,6 @@
 // 附件进对象存储自测：升级 dsh、改 attachment-oss / client-api、改 DSH_SERVE_ATTACHMENT_OSS_* 之后跑。失败退出码 1。
 // 在 dsh 容器里跑，只读容器自己的环境变量：
-//   kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/attachment-oss-selftest.mjs
+//   kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/attachment-oss-selftest.mjs
 // 会调真实模型（两问），模型要能看图。
 // ① 走 dsh 自带的上传接口（工作台用的那个）传一张图、一个文件；② 走 client-api 传图并问真实模型，清掉本机缓存后再追问。
 // 每次用随机内容，会留下两个测试会话和 3 个很小的附件；是否真在桶里，用输出的 key 另外到桶里核对。

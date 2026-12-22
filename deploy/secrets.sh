@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # 按环境文件和密钥文件，建 / 更新 dsh 容器用的 K8S Secret 和补丁 ConfigMap（都是 create --dry-run | apply，可重复跑）。
 #   secrets.sh all          下面全部
-#   secrets.sh llm          模型 key            → Secret <Deployment 名>-llm（容器里的变量名是 DSH_SERVE_LLM_KEY_ENV）
-#   secrets.sh client-api   接口 Bearer key     → Secret <Deployment 名>-client-api
-#   secrets.sh session-pg   会话库口令          → Secret <Deployment 名>-session-pg
-#   secrets.sh oss          附件桶访问密钥      → Secret <Deployment 名>-attachment-oss
-#   secrets.sh git          deploy key + 主机公钥 → Secret <Deployment 名>-git
-#   secrets.sh patch        deploy.patch.yml    → ConfigMap <Deployment 名>-patch
+#   secrets.sh llm          模型 key            → Secret <dsh 名>-llm（容器里的变量名是 DSH_SERVE_LLM_KEY_ENV）
+#   secrets.sh client-api   接口 Bearer key     → Secret <dsh 名>-client-api
+#   secrets.sh session-pg   会话库口令          → Secret <dsh 名>-session-pg
+#   secrets.sh oss          附件桶访问密钥      → Secret <dsh 名>-attachment-oss
+#   secrets.sh git          deploy key + 主机公钥 → Secret <dsh 名>-git
+#   secrets.sh patch        deploy.patch.yml    → ConfigMap <dsh 名>-patch
 # 登录代理的 Secret（PROXY_KEY / SESSION_KEY / 账号）由 web-auth/users.sh apply 建，不在这里。
 # 生效：git 那个挂成文件，Pod 里会自动更新、不用重启；其余是环境变量或启动参数，改完要重启 dsh 容器才生效。
 # 密钥值不出现在命令行输出里。

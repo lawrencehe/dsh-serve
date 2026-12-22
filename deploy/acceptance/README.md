@@ -4,7 +4,7 @@
 
 部署层面的自测、压测、NAS 测试和整体回归。插件自己的单元测试在各插件的 `tests/` 里（仓库根 `node scripts/check.mjs`），不在这里。
 
-所有脚本读和部署同一份环境文件（`deploy/env`，可用 `DSH_SERVE_ENV` 换；密钥文件同理），shell 脚本经 `lib/common.sh`，运维机上跑的 `.mjs` 经 `lib/env.mjs`。在 dsh 容器里跑的脚本只读容器自己的环境变量。下面命令里的 `<命名空间>`、`<Deployment 名>` 是环境文件的 `DSH_SERVE_NAMESPACE`、`DSH_SERVE_DEPLOY`。
+所有脚本读和部署同一份环境文件（`deploy/env`，可用 `DSH_SERVE_ENV` 换；密钥文件同理），shell 脚本经 `lib/common.sh`，运维机上跑的 `.mjs` 经 `lib/env.mjs`。在 dsh 容器里跑的脚本只读容器自己的环境变量。下面命令里的 `<命名空间>`、`<dsh 名>` 是环境文件的 `DSH_SERVE_NAMESPACE`、`DSH_SERVE_DEPLOY`。
 
 ## 一览
 
@@ -34,9 +34,9 @@
 
 ```bash
 # 在 dsh 容器里跑的三个：脚本从标准输入送进去
-kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
-kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/attachment-oss-selftest.mjs
-kubectl -n <命名空间> exec -i deploy/<Deployment 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/nas-selftest.mjs
+kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
+kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/attachment-oss-selftest.mjs
+kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/nas-selftest.mjs
 # 在运维机上跑（要 kubectl、psql）
 node deploy/acceptance/selftest/session-pg-selftest.mjs --restart
 ```
@@ -132,11 +132,11 @@ deploy/acceptance/loadtest/run.sh down
 ```bash
 deploy/render.sh && deploy/acceptance/loadtest/nas-startup.sh seed      # 前置
 deploy/acceptance/nas-e2e/run.sh up
-deploy/acceptance/nas-e2e/run.sh deploy '{"name":"<Deployment 名>-nas-e2e-a","inst":"t1","release":"r0","node":"<节点>"}'
-deploy/acceptance/nas-e2e/run.sh case seed <Deployment 名>-nas-e2e-a 3          # 建 3 个会话，最后一行输出 JSON
-deploy/acceptance/nas-e2e/run.sh case resume <Deployment 名>-nas-e2e-a '<上一步的 JSON>'   # 续聊：会话号不变、历史加一
-deploy/acceptance/nas-e2e/run.sh case web <Deployment 名>-nas-e2e-a <插件包名> <安装地址>   # 网页接口改设置、卸载再安装插件
-deploy/acceptance/nas-e2e/run.sh case list <Deployment 名>-nas-e2e-a            # 会话列表耗时、缺标题的数量
+deploy/acceptance/nas-e2e/run.sh deploy '{"name":"<dsh 名>-nas-e2e-a","inst":"t1","release":"r0","node":"<节点>"}'
+deploy/acceptance/nas-e2e/run.sh case seed <dsh 名>-nas-e2e-a 3          # 建 3 个会话，最后一行输出 JSON
+deploy/acceptance/nas-e2e/run.sh case resume <dsh 名>-nas-e2e-a '<上一步的 JSON>'   # 续聊：会话号不变、历史加一
+deploy/acceptance/nas-e2e/run.sh case web <dsh 名>-nas-e2e-a <插件包名> <安装地址>   # 网页接口改设置、卸载再安装插件
+deploy/acceptance/nas-e2e/run.sh case list <dsh 名>-nas-e2e-a            # 会话列表耗时、缺标题的数量
 deploy/acceptance/nas-e2e/cut.sh 60                                             # NAS 断网 60 秒再恢复
 deploy/acceptance/nas-e2e/run.sh bench 50 60                                    # NAS 对本地盘，约 15 分钟
 deploy/acceptance/nas-e2e/run.sh down

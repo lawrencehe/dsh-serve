@@ -7,14 +7,14 @@
 #   run.sh load <被测 Deployment 名> <conc|fill|resume> …   同 ../loadtest/load.mjs
 #   run.sh bench [并发] [秒]   NAS 与节点本地盘对比，按 NAS、本地、本地、NAS 各跑一遍（约 15 分钟）；期间不要跑别的
 #   run.sh down               删掉全部测试资源（NAS 上的 test/ 目录另删）
-# 被测 Deployment 的名字用 <Deployment 名>-nas-e2e-a / -b（down 只删这两个）。
+# 被测 Deployment 的名字用 <dsh 名>-nas-e2e-a / -b（down 只删这两个）。
 # 要 kubectl、jq、node。
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
 # shellcheck source=../lib/common.sh
 . "$HERE/../lib/common.sh"
 need DSH_SERVE_NAMESPACE DSH_SERVE_DEPLOY DSH_SERVE_IMAGE_PULL_SECRET DSH_SERVE_PORT DSH_SERVE_PUBLIC_HOST DSH_SERVE_NAS_PV DSH_SERVE_NAS_SUBDIR \
-     DSH_SERVE_INSTANCE DSH_SERVE_LLM_KEY_ENV DSH_SERVE_NODE_HEAP_MB DSH_SERVE_TEST_NODE_DSH DSH_SERVE_TEST_NODE_DRV DSH_SERVE_TEST_INPUTS DSH_SERVE_NPM_REGISTRY
+     DSH_SERVE_LLM_KEY_ENV DSH_SERVE_NODE_HEAP_MB DSH_SERVE_TEST_NODE_DSH DSH_SERVE_TEST_NODE_DRV DSH_SERVE_TEST_INPUTS DSH_SERVE_NPM_REGISTRY
 NS=$DSH_SERVE_NAMESPACE; E2E=$DSH_SERVE_DEPLOY-nas-e2e; DRV=$E2E-driver; PORT=$DSH_SERVE_PORT; export E2E_NAME=$E2E
 MANIFEST="$DSH_SERVE_ROOT/deploy/out/k8s.yaml"; LT="$HERE/../loadtest"
 TEST=$DSH_SERVE_NAS_SUBDIR/test

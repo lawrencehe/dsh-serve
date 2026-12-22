@@ -1,25 +1,28 @@
 // 由渲染好的部署清单（deploy/out/k8s.yaml）生成测试用 Deployment：挂载、启动前步骤照搬，去掉全部线上密钥和地址。
 // kubectl create --dry-run=client -f k8s.yaml -o json | node variant.mjs '{"name":…,"inst":…,"release":…,"node":…,"pg":true,"oss":false,"local":false}'
-// 读环境变量（run.sh 已经从环境文件导出）：命名空间、NAS 子目录、实例名、模型 key 的变量名、测试资源的名字前缀 E2E_NAME。
+// 读环境变量（run.sh 已经从环境文件导出）：命名空间、NAS 子目录、模型 key 的变量名、测试资源的名字前缀 E2E_NAME。
 import { readFileSync } from 'node:fs';
 const E = process.env, must = (n) => { if (!E[n]) throw new Error('缺环境变量 ' + n); return E[n]; };
-const NS = must('DSH_SERVE_NAMESPACE'), SUB = must('DSH_SERVE_NAS_SUBDIR'), INST = must('DSH_SERVE_INSTANCE'), LLM = must('DSH_SERVE_LLM_KEY_ENV'), NAME = must('E2E_NAME'), HEAP = must('DSH_SERVE_NODE_HEAP_MB');
-const o = { root: 'test/e2e/', inst: INST, pg: true, oss: false, local: false, ...JSON.parse(process.argv[2]) };
+const NS = must('DSH_SERVE_NAMESPACE'), SUB = must('DSH_SERVE_NAS_SUBDIR'), LLM = must('DSH_SERVE_LLM_KEY_ENV'), NAME = must('E2E_NAME'), HEAP = must('DSH_SERVE_NODE_HEAP_MB');
+const o = { root: 'test/e2e/', inst: 'e2e-0', pg: true, oss: false, local: false, ...JSON.parse(process.argv[2]) };
 const docs = readFileSync(0, 'utf8').split(/\n(?=\{)/).map((x) => JSON.parse(x));
-const d = docs.flatMap((x) => x.items ?? [x]).find((x) => x.kind === 'Deployment');
+const d = docs.flatMap((x) => x.items ?? [x]).find((x) => x.kind === 'StatefulSet');
 const labels = { app: o.name };
+// 测试用 Deployment：名字和实例目录由参数定，不跟 Pod 名走，换节点重建时目录不变
+d.kind = 'Deployment'; for (const k of ['serviceName', 'podManagementPolicy', 'updateStrategy']) delete d.spec[k]; d.spec.strategy = { type: 'Recreate' };
 d.metadata = { name: o.name, namespace: NS, labels }; d.spec.selector.matchLabels = labels; d.spec.template.metadata.labels = labels;
 const s = d.spec.template.spec;
 s.nodeSelector = { 'kubernetes.io/hostname': o.node }; s.tolerations = [{ operator: 'Exists', effect: 'NoSchedule' }];
 // 全部挪到 NAS 的测试目录 <子目录>/test/e2e/ 下，换实例名和版本
 for (const c of [...s.initContainers, ...s.containers]) for (const m of c.volumeMounts) if (m.name === 'nas') {
+  if (m.subPathExpr) { m.subPath = m.subPathExpr.replace('$(POD_NAME)', 'INST'); delete m.subPathExpr; }
   if (!m.subPath?.startsWith(SUB + '/')) throw new Error('挂载不在 NAS 子目录下：' + JSON.stringify(m));
-  m.subPath = SUB + '/' + o.root + m.subPath.slice(SUB.length + 1).replace('instances/' + INST, 'instances/' + o.inst).replace(/releases\/[^/]+/, 'releases/' + o.release);
+  m.subPath = SUB + '/' + o.root + m.subPath.slice(SUB.length + 1).replace('instances/INST', 'instances/' + o.inst).replace(/releases\/[^/]+/, 'releases/' + o.release);
 }
 const c = s.containers[0];
 const OSS = ['DSH_SERVE_ATTACHMENT_OSS_BUCKET', 'DSH_SERVE_ATTACHMENT_OSS_REGION', 'DSH_SERVE_ATTACHMENT_OSS_ENDPOINT', 'DSH_SERVE_ATTACHMENT_OSS_PUBLIC_ENDPOINT', 'DSH_SERVE_ATTACHMENT_OSS_ACCESS_KEY_ID', 'DSH_SERVE_ATTACHMENT_OSS_ACCESS_KEY_SECRET'];
-const keep = ['POD_IP', 'DSH_HOME', 'DSH_PORT', 'DSH_TRUSTED_HOSTS', 'DSH_PUBLIC_URL', 'GIT_SSH_COMMAND', ...(o.oss ? OSS : [])];
-const extra = { NODE_OPTIONS: '--max-old-space-size=' + HEAP + ' --require /lt/probe.cjs', PROBE_DIR: '/tmp', [LLM]: 'mock', DSH_SERVE_CLIENT_API_KEY: 'loadtest', DSH_SERVE_PROXY_KEY: 'nas-e2e-proxy-key-not-a-secret-0000', // 插件要求不短于 32 字符
+const keep = ['POD_IP', 'POD_NAME', 'DSH_HOME', 'DSH_PORT', 'DSH_TRUSTED_HOSTS', 'DSH_PUBLIC_URL', 'GIT_SSH_COMMAND', ...(o.oss ? OSS : [])];
+const extra = { NODE_OPTIONS: '--max-old-space-size=' + HEAP + ' --require /lt/probe.cjs', PROBE_DIR: '/tmp', [LLM]: 'mock', DSH_SERVE_INSTANCE: o.inst, DSH_SERVE_CLIENT_API_KEY: 'loadtest', DSH_SERVE_PROXY_KEY: 'nas-e2e-proxy-key-not-a-secret-0000', // 插件要求不短于 32 字符
   ...(o.pg ? { DSH_SERVE_SESSION_PG_HOST: NAME + '-driver', DSH_SERVE_SESSION_PG_PORT: '5432', DSH_SERVE_SESSION_PG_USER: 'e2e', DSH_SERVE_SESSION_PG_DATABASE: 'dsh_serve', DSH_SERVE_SESSION_PG_PASSWORD: 'nas-e2e-only' } : {}) };
 c.env = [...c.env.filter((e) => keep.includes(e.name)), ...Object.entries(extra).map(([name, value]) => ({ name, value }))];
 delete c.envFrom;

@@ -20,7 +20,7 @@ const [NS, DEPLOY, GW, USER_A, USER_B, PG_HOST, PG_PORT, PG_USER, PG_DB, PG_PASS
 const INPUTS = json('DSH_SERVE_TEST_INPUTS')
 const run = (cmd, args, opt = {}) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 << 20, stdio: ['pipe', 'pipe', 'pipe'], ...opt })
 const kubectl = (...a) => run('kubectl', ['-n', NS, ...a])
-const POD = ['exec', '-i', 'deploy/' + DEPLOY, '-c', 'dsh', '--']
+const POD = ['exec', '-i', 'sts/' + DEPLOY, '-c', 'dsh', '--']
 const sh = (s) => kubectl(...POD, 'sh', '-c', s)
 const sql = (q) => run('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-h', PG_HOST, '-p', PG_PORT, '-U', PG_USER, '-d', PG_DB, '-qAtc', q], { env: { PATH: process.env.PATH, PGPASSWORD: PG_PASSWORD } }).trim()
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
@@ -95,8 +95,8 @@ console.log('INFO  在 PG 里直接删行：重启前 网关侧列表' + (cut.in
 const busy = sql("SELECT count(*) FROM sessions WHERE updated_at > now() - interval '5 minutes' AND coalesce(workspace, '') NOT LIKE '%/users/" + USER_A + "' AND coalesce(workspace, '') NOT LIKE '%/users/" + USER_B + "'")
 if (busy !== '0') { console.error('最近 5 分钟有 ' + busy + ' 个别人的会话在写，不重启。等空闲再跑'); process.exit(3) }
 const before = podInfo(), t = Date.now()
-kubectl('rollout', 'restart', 'deploy/' + DEPLOY)
-kubectl('rollout', 'status', 'deploy/' + DEPLOY, '--timeout=300s')
+kubectl('rollout', 'restart', 'sts/' + DEPLOY)
+kubectl('rollout', 'status', 'sts/' + DEPLOY, '--timeout=300s')
 for (let i = 0; ; i += 1) { const ok = await gateway({ op: 'history', conversation: b.conversation }).then(r => r.status === 200, () => false); if (ok) break; if (i > 60) throw new Error('重启后 2 分钟内接口没恢复'); await sleep(2000) }
 const after = podInfo()
 check(after.name !== before.name, '容器已重建，内存清空', before.name + ' → ' + after.name + '，' + Math.round((Date.now() - t) / 1000) + ' 秒后接口可用；镜像' + (after.image === before.image ? '没变' : '变了'))

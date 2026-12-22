@@ -1,11 +1,13 @@
-# dsh（DeepSeek Harness）web profile：Service + Deployment。由 render.sh 渲染，参数见 env.example。
+# dsh（DeepSeek Harness）web profile：Service + Headless Service + StatefulSet。由 render.sh 渲染，参数见 env.example。
 # 公网入口在 ingress.yaml.tpl：先过账号密码登录代理（web-auth/），再到本容器。
 # dsh 未经安全审计、带执行命令能力，见 README「安全与限制」。
-# 单副本 + Recreate：会话在 PG、附件在对象存储，但进程内状态和实例目录仍只能有一个写者。
+# 每个 Pod 是一个实例，实例名 = Pod 名（<名字>-0、<名字>-1…）：会话在 PG、附件在对象存储，但进程内状态和实例目录只能有一个写者，
+# StatefulSet 保证同名 Pod 不会同时有两个。默认 1 个副本；加副本前先看 docs/DSH-Serve.md 第十七节「多容器」。
+# 节点失联时 K8S 不会自动在别处重建（它不能确定旧 Pod 已停）：确认节点真的停了，再 kubectl delete pod <Pod 名> --force。
 # 持久化在 NAS（nas.yaml.tpl），子目录：
-#   <子目录>/instances/<实例>            → DSH_HOME（只有这个实例写）
+#   <子目录>/instances/<Pod 名>          → DSH_HOME（只有这个实例写）
 #   <子目录>/releases/<版本>/{web,local-plugins} → 插件目录，版本用 plugin-release.sh 建和切换
-#   <子目录>/shared/workspace、shared/home → 工作目录、用户主目录（以后多实例时共用）
+#   <子目录>/shared/workspace、shared/home → 工作目录、用户主目录（各实例共用）
 # 投影缓存也在实例目录里：放临时盘的话 Pod 一重建，工作台旧会话的标题和统计全丢。
 # 没列进 volumeMounts 的路径都在容器磁盘上，重启即清空。程序目录（/opt/dsh）不要挂，会盖住镜像里的新版本。
 ---
@@ -21,15 +23,35 @@ spec:
   ports:
     - {name: http, port: 80, targetPort: http, protocol: TCP}
 ---
+# 给每个 Pod 固定域名 <Pod 名>.${DSH_SERVE_DEPLOY}-headless：路由组件按实例转发、登录代理固定连 0 号实例都用它。
+# Headless Service 不做端口转换，地址要带容器端口 :${DSH_SERVE_PORT}
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${DSH_SERVE_DEPLOY}-headless
+  namespace: ${DSH_SERVE_NAMESPACE}
+  labels: {app: ${DSH_SERVE_DEPLOY}}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  # Pod 一有 IP 就登记域名，不等就绪：重启后域名尽早指到新 Pod，不让解析缓存拖慢恢复
+  publishNotReadyAddresses: true
+  selector: {app: ${DSH_SERVE_DEPLOY}}
+  ports:
+    - {name: http, port: ${DSH_SERVE_PORT}, targetPort: http, protocol: TCP}
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: ${DSH_SERVE_DEPLOY}
   namespace: ${DSH_SERVE_NAMESPACE}
   labels: {app: ${DSH_SERVE_DEPLOY}}
 spec:
+  serviceName: ${DSH_SERVE_DEPLOY}-headless
   replicas: 1
-  strategy: {type: Recreate}
+  # Parallel：实例之间没有先后依赖；默认的 OrderedReady 在新版本起不来时，改回旧清单也不会自动换掉坏 Pod，要手工删
+  podManagementPolicy: Parallel
+  updateStrategy: {type: RollingUpdate}
   selector:
     matchLabels: {app: ${DSH_SERVE_DEPLOY}}
   template:
@@ -42,6 +64,7 @@ spec:
         - name: ${DSH_SERVE_IMAGE_PULL_SECRET}
       # 不挂 ServiceAccount token：dsh 会执行模型生成的命令，不给它 K8S 权限
       automountServiceAccountToken: false
+      # 不能去掉：Service 名是 dsh 时，K8S 会注入 DSH_PORT=tcp://… 等变量，和 dsh 自己的变量同名
       enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
@@ -68,13 +91,15 @@ spec:
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
+          env:
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
           securityContext:
             runAsUser: 0
             runAsNonRoot: false
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL], add: [CHOWN]}
           volumeMounts:
-            - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}", subPath: "${DSH_SERVE_NAS_SUBDIR}/instances/${DSH_SERVE_INSTANCE}"}
+            - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}", subPathExpr: "${DSH_SERVE_NAS_SUBDIR}/instances/$(POD_NAME)"}
             - {name: nas, mountPath: "${DSH_SERVE_USER_HOME}", subPath: "${DSH_SERVE_NAS_SUBDIR}/shared/home"}
             - {name: nas, mountPath: "${DSH_SERVE_WORKSPACE_DIR}", subPath: "${DSH_SERVE_NAS_SUBDIR}/shared/workspace"}
             - {name: nas, mountPath: /release, subPath: "${DSH_SERVE_NAS_SUBDIR}/releases/${DSH_SERVE_RELEASE}"}
@@ -85,11 +110,13 @@ spec:
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
+          env:
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
           volumeMounts:
-            - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}", subPath: "${DSH_SERVE_NAS_SUBDIR}/instances/${DSH_SERVE_INSTANCE}"}
+            - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}", subPathExpr: "${DSH_SERVE_NAS_SUBDIR}/instances/$(POD_NAME)"}
       containers:
         - name: dsh
           image: ${DSH_SERVE_IMAGE}
@@ -100,17 +127,20 @@ spec:
           env:
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            # 下面用 $(POD_NAME) 引用它，必须写在前面
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: DSH_HOME
               value: "${DSH_SERVE_DSH_HOME}"
-            # 本实例的名字，和路由表里的实例名一致：会话写入权按它区分实例（插件 session-postgres）。
+            # 本实例的名字（= Pod 名），和路由表里的实例名一致：会话写入权按它区分实例（插件 session-postgres）。
             # 连同一个库的每个实例必须不同名，否则会互相抢正在回答的会话
             - name: DSH_SERVE_INSTANCE
-              value: "${DSH_SERVE_INSTANCE}"
+              value: "$(POD_NAME)"
             - name: DSH_PORT
               value: "${DSH_SERVE_PORT}"
-            # 经公网域名、Service 名、port-forward 访问时 /api 信任的 authority；不在名单里的 Host 一律被拒
+            # 经公网域名、Service 名、本 Pod 的固定域名、port-forward 访问时 /api 信任的 authority；不在名单里的 Host 一律被拒
             - name: DSH_TRUSTED_HOSTS
-              value: "${DSH_SERVE_PUBLIC_HOST} ${DSH_SERVE_DEPLOY} ${DSH_SERVE_DEPLOY}.${DSH_SERVE_NAMESPACE} ${DSH_SERVE_DEPLOY}.${DSH_SERVE_NAMESPACE}.svc.cluster.local localhost:${DSH_SERVE_PORT} 127.0.0.1:${DSH_SERVE_PORT}"
+              value: "${DSH_SERVE_PUBLIC_HOST} ${DSH_SERVE_DEPLOY} ${DSH_SERVE_DEPLOY}.${DSH_SERVE_NAMESPACE} ${DSH_SERVE_DEPLOY}.${DSH_SERVE_NAMESPACE}.svc.cluster.local $(POD_NAME).${DSH_SERVE_DEPLOY}-headless.${DSH_SERVE_NAMESPACE}.svc.cluster.local:${DSH_SERVE_PORT} localhost:${DSH_SERVE_PORT} 127.0.0.1:${DSH_SERVE_PORT}"
             # 公网入口（ingress.yaml.tpl）；日志里的登录链接按它打印
             - name: DSH_PUBLIC_URL
               value: "https://${DSH_SERVE_PUBLIC_HOST}/"
@@ -176,7 +206,7 @@ spec:
             periodSeconds: 20
             failureThreshold: 3
           volumeMounts:
-            - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}", subPath: "${DSH_SERVE_NAS_SUBDIR}/instances/${DSH_SERVE_INSTANCE}"}
+            - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}", subPathExpr: "${DSH_SERVE_NAS_SUBDIR}/instances/$(POD_NAME)"}
             # 版本目录：只用 plugin-release.sh switch 改，两行要一起变
             - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}/profiles/web", subPath: "${DSH_SERVE_NAS_SUBDIR}/releases/${DSH_SERVE_RELEASE}/web"}
             - {name: nas, mountPath: "${DSH_SERVE_DSH_HOME}/local-plugins", subPath: "${DSH_SERVE_NAS_SUBDIR}/releases/${DSH_SERVE_RELEASE}/local-plugins"}

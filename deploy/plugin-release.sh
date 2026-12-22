@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dsh 插件目录按版本管理：每个版本是 NAS 上的一个目录 <子目录>/releases/<版本>/{web,local-plugins}，Deployment 挂其中一个。
+# dsh 插件目录按版本管理：每个版本是 NAS 上的一个目录 <子目录>/releases/<版本>/{web,local-plugins}，StatefulSet 挂其中一个（各实例共用）。
 #   plugin-release.sh list                       列出版本，标出当前在用的
 #   plugin-release.sh adopt                      把当前在用的版本登记为「已完成」（首次部署装好插件后跑一次，之后才能以它为基础建新版本）
 #   plugin-release.sh new [选项]                 从当前版本复制出新版本，装好插件并检查；不影响线上
@@ -19,8 +19,8 @@ need DSH_SERVE_NAMESPACE DSH_SERVE_DEPLOY DSH_SERVE_IMAGE_PULL_SECRET DSH_SERVE_
 NS=$DSH_SERVE_NAMESPACE; DEPLOY=$DSH_SERVE_DEPLOY; HOME_DIR=$DSH_SERVE_DSH_HOME; WEB=$HOME_DIR/profiles/web; LP=$HOME_DIR/local-plugins
 RELROOT=$DSH_SERVE_NAS_SUBDIR/releases; POD=$DEPLOY-release-helper
 [ $# -gt 0 ] || { sed -n 2,13p "$0"; exit 2; }
-IMAGE=$(K get deploy "$DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
-CURRENT=$(K get deploy "$DEPLOY" -o jsonpath="{.spec.template.spec.containers[0].volumeMounts[?(@.mountPath==\"$WEB\")].subPath}" | sed -n 's#.*releases/\([^/]*\)/web$#\1#p')
+IMAGE=$(K get sts "$DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
+CURRENT=$(K get sts "$DEPLOY" -o jsonpath="{.spec.template.spec.containers[0].volumeMounts[?(@.mountPath==\"$WEB\")].subPath}" | sed -n 's#.*releases/\([^/]*\)/web$#\1#p')
 [ -n "$CURRENT" ] || die "$DEPLOY 没有按版本挂插件目录（不是用 k8s.yaml.tpl 部署的？），不能用这个脚本"
 
 helper() { # helper [新版本]：起一个挂着 releases/ 的临时 Pod；给了新版本就把它挂成插件目录
@@ -142,7 +142,7 @@ switch)
   grep -q "releases/$V/web" "$TMP/k8s.yaml" || { rm -rf "$NEXT" "$TMP"; die "渲染结果里没有新版本，没有切换"; }
   if K apply -f "$TMP/k8s.yaml"; then cat "$NEXT" > "$DSH_SERVE_ENV"; rm -rf "$NEXT" "$TMP"; else rm -rf "$NEXT" "$TMP"; die "发布失败，环境文件没有改"; fi
   "$HERE/render.sh" >/dev/null
-  K rollout status "deploy/$DEPLOY" --timeout=300s
+  K rollout status "sts/$DEPLOY" --timeout=300s
   echo "已切换到 $V；$DSH_SERVE_ENV 已改，记得同步给其他人（别人用旧的环境文件发布会切回旧版本）" ;;
 *) sed -n 2,13p "$0"; exit 2 ;;
 esac

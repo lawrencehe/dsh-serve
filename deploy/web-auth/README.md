@@ -49,7 +49,7 @@ kubectl -n <命名空间> create configmap <登录代理名>-code --from-file=pr
 kubectl -n <命名空间> rollout restart deploy/<登录代理名>     # 滚动重启，不断线
 # 改了 k8s.yaml.tpl 或相关参数：deploy/render.sh 后 kubectl apply -f deploy/out/web-auth/k8s.yaml
 # 换 key（先改密钥文件）：users.sh apply，再重启代理和 dsh 容器（dsh 的环境变量只在启动时读）
-kubectl -n <命名空间> rollout restart deploy/<登录代理名> deploy/<dsh 名>
+kubectl -n <命名空间> rollout restart deploy/<登录代理名> sts/<dsh 名>
 ```
 
 **回滚**：`ingress.yaml.tpl` 的后端改成 dsh 的 Service 再渲染、apply，即回到 token 链接登录；插件和代理留着不影响。
