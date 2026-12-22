@@ -4,7 +4,7 @@
 
 | 组件 | 位置 | 作用 |
 | --- | --- | --- |
-| 登录代理 | `proxy.mjs`、`k8s.yaml.tpl` | Deployment + ClusterIP Service，Ingress 的后端。登录页 `/_auth/login`、退出 `/_auth/logout`、健康检查 `/_auth/healthz`；登录后把请求（含 WebSocket、SSE）原样转给 dsh 的 Service，加信任头 `X-DSH-Serve-Proxy-Auth` 和 `X-DSH-Serve-User`，删掉客户端自带的 `X-DSH-Serve-*`；公网 `/v1/` 一律 403。用 dsh 镜像里的 node 跑，代码经 ConfigMap `<登录代理名>-code` 挂入，无第三方依赖 |
+| 登录代理 | `proxy.mjs`、`k8s.yaml.tpl` | Deployment + ClusterIP Service，Ingress 的后端。登录页 `/_auth/login`、退出 `/_auth/logout`、健康检查 `/_auth/healthz`；登录后把请求（含 WebSocket、SSE）原样转给 dsh 的 0 号实例（经 Headless Service，不走公共 Service：多实例时那样会随机落到不同实例），加信任头 `X-DSH-Serve-Proxy-Auth` 和 `X-DSH-Serve-User`，删掉客户端自带的 `X-DSH-Serve-*`；公网 `/v1/` 一律 403。用 dsh 镜像里的 node 跑，代码经 ConfigMap `<登录代理名>-code` 挂入，无第三方依赖 |
 | dsh 插件 `proxy-auth` | 仓库 `plugins/proxy-auth/` | 请求头 `X-DSH-Serve-Proxy-Auth` 等于环境变量 `DSH_SERVE_PROXY_KEY` 就认证为 owner。dsh 自己的 token 登录照旧可用，只作应急 |
 | 账号 | `users.sh`，账号表路径是环境文件的 `DSH_SERVE_WEB_USERS_CSV` | 明文密码只在账号表；同步时生成 scrypt 哈希，和两个 key 一起写进 Secret `<登录代理名>`（`PROXY_KEY` / `SESSION_KEY` / `users.json`） |
 | 两个 key | 密钥文件的 `DSH_SERVE_PROXY_KEY`、`DSH_SERVE_WEB_SESSION_KEY`（都至少 32 字符） | 前者是代理 → dsh 的信任头（也注入 dsh 容器），后者签登录 Cookie |

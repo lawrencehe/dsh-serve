@@ -9,8 +9,8 @@
                         │ 没登录：登录页             ├─ 插件 proxy-auth：只认带信任头的请求（owner）
                         │ 登录后：转发并加信任头      ├─ 插件 client-api：/v1/*，Bearer key
                         └ /v1/：403                  ├─ 插件 session-postgres → PG
-App / 网页 ──> 业务网关 ──（集群内 Service）────────>  ├─ 插件 attachment-oss → 对象存储
-                                                     └─ 数据目录、插件目录、工作区 → NAS
+App / 网页 ──> 业务网关 ──> 用户路由组件（router/）──>  ├─ 插件 attachment-oss → 对象存储
+                          （按用户选实例；单实例可不装） └─ 数据目录、插件目录、工作区 → NAS
 ```
 
 ## 用法：填 env → 渲染 → apply
@@ -44,6 +44,8 @@ deploy/plugin-release.sh adopt
 
 # 7. 检查（见 deploy/acceptance/README.md）
 kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- node --input-type=module - < deploy/acceptance/selftest/upload-selftest.mjs
+
+# 8. 用户路由组件（建议单实例时就装，以后加实例不用改网关）：镜像、清单、登记实例，见 router/README.md
 ```
 
 所有脚本开头都 source 同一份环境文件（`lib/env.sh`）：默认 `deploy/env`，换别的用 `DSH_SERVE_ENV=<路径>`；密钥文件默认是环境文件同目录的 `secrets.env`，换别的用 `DSH_SERVE_SECRETS_ENV=<路径>`。一个仓库管多套环境时，每套一份环境文件。
@@ -69,18 +71,61 @@ dsh 按「装在自己电脑上」设计：目录归自己所有、主目录一�
 - 两个 Service：`<dsh 名>`（80，落到任意实例，单实例时给网关和自检用）和 Headless Service `<dsh 名>-headless`。后者给每个 Pod 固定域名 `<Pod 名>.<dsh 名>-headless.<命名空间>.svc.cluster.local:<dsh 端口>`，**要带容器端口**（Headless 不做端口转换）。路由组件和登录代理用它；登录代理固定连 0 号实例。
 - 起不来时怎么退：重新 `apply` 旧清单即可，坏 Pod 会被自动换掉（`podManagementPolicy: Parallel`；默认的 `OrderedReady` 要先手工删坏 Pod）。
 - **节点失联时不会自动在别处重建**：K8S 不能确定旧 Pod 已停，会一直等。确认节点真的停了，再 `kubectl -n <命名空间> delete pod <Pod 名> --force --grace-period=0`；节点其实还活着时这么做会有两个进程写同一个实例目录。
-- 加副本之前先看 [docs/DSH-Serve.md](../docs/DSH-Serve.md) 第十七节「多容器」列的前置项。
+- 实例名为什么不能随便改、清单里哪几项不能去掉，见 [docs/DSH-Serve.md](../docs/DSH-Serve.md) 第五节「一个 Pod 一个实例」。
 
-**从以前的 Deployment 版清单换过来**（以前实例名是环境文件里的 `DSH_SERVE_INSTANCE`，现在是 Pod 名）。要停一次服务；旧的 Deployment 留到稳定后再删，**删掉它之前不要加第二个副本**（以前的实例名如果是 `<dsh 名>-1`，正好和第二个 Pod 重名）：
+看现在的状态：
 
-1. 路由组件的固定地址表里新旧实例名都写上，重启它。
-2. 旧 Deployment 缩到 0，**等 Pod 消失**。
-3. 会话库里执行 `update sessions set active_until = null where writer_instance = '<旧实例名>'`：正在回答时被停掉的会话还占着写入权，改名后不再是「同名重启」，不清的话要等到期（最长 300 秒）才能续聊。
-4. NAS 上把 `instances/<旧实例名>` 改名成 `instances/<dsh 名>-0`。
-5. `apply` 新清单，等就绪；`route.sh rename <旧实例名> <dsh 名>-0`。
-6. 路由组件改用 `DSH_SERVE_ROUTER_INSTANCE_URL` 模板，登录代理重新渲染后 `apply`。
+```bash
+kubectl -n <命名空间> get sts,pod -l app=<dsh 名>
+deploy/router/route.sh list                       # 每个实例的状态和人数
+# 重启、发布前看有没有人正在等回答（在会话库里执行）
+#   select writer_instance, count(*) from sessions where active_until > now() group by 1;
+```
 
-回退按相反的顺序做，第 3 步换成新实例名。环境文件里的 `DSH_SERVE_INSTANCE` 已经没用，删掉。
+重启、换插件版本、换镜像都会让这个实例停一会儿：正在生成的回答会断，之后可以接着聊；其他用户在这期间得到 503。实测单实例约 20～30 秒。
+
+### 加实例、减实例
+
+**两个以上实例还没在真实集群上跑过**，先做完 [docs/DSH-Serve.md](../docs/DSH-Serve.md) 第十七节「多容器」列的前置项。要求已经装了路由组件，业务网关指向它；网关还直连 dsh 的 Service 时不能加，请求会随机落到不同实例。
+
+加一个：
+
+1. 看节点放不放得下新 Pod 的 request；看 NAS 的 `instances/` 下、路由表和路由组件的固定地址表里有没有和新 Pod 重名的旧实例，有就先清掉（会话库里旧会话的 `writer_instance` 留着旧名字没关系，只要没有没到期的 `active_until`）。
+2. 清单模板里的副本数加一，渲染、应用，等新 Pod 就绪。数据目录由启动前步骤自动建好；插件和模型配置在 `releases/` 里，各实例共用。
+3. 从路由组件的 Pod 里带 key 访问 `http://<新 Pod 名>.<dsh 名>-headless.<命名空间>.svc.cluster.local:<dsh 端口>/v1/parameters`，返回 200。
+4. `route.sh add <新 Pod 名>`：从这时起新用户会分过去，老用户不动。
+
+减一个（只能减序号最大的）：`route.sh drain` → 逐个 `route.sh move` 走上面的用户 → 副本数减一 → `route.sh remove`。NAS 上的实例目录留着，不影响别的实例。
+
+工作台固定连 0 号实例。会话在库里，各实例的会话都看得到；但工作区登记、日志、定时任务只有 0 号实例自己的。
+
+### 从 Deployment 换成 StatefulSet
+
+从以前的 Deployment 版清单换过来（以前实例名是环境文件里的 `DSH_SERVE_INSTANCE`，现在是 Pod 名）。要停一次服务；旧的 Deployment 留到稳定后再删，**删掉它之前不要加第二个副本**（以前的实例名如果是 `<dsh 名>-1`，正好和第二个 Pod 重名）。这套步骤在一个项目上做过演练和正式切换，服务中断约 20～40 秒。
+
+停机前：
+
+1. 先建好新名字的 Secret、ConfigMap 和两个 Service，内容和旧的一致；新 Service 这时还没有 Pod，不影响现有流量。
+2. 路由组件的地址：旧实例名写进固定地址表、指向旧 Service，新实例名走地址模板；应用后它会滚动重启。没装路由组件的跳过。
+3. 用服务端试运行（`kubectl apply --dry-run=server -o yaml`）展开新清单，和线上 Deployment 的 Pod 模板逐项比：除了名字，不应该有别的差别。**插件版本尤其要一致**，否则切换时会顺带换掉插件。
+4. 确认没有人正在等回答，通知同事这段时间不要发布。
+
+停机：
+
+5. 旧 Deployment 缩到 0，**等 Pod 消失**。
+6. 会话库里执行 `update sessions set active_until = null where writer_instance = '<旧实例名>'`：正在回答时被停掉的会话还占着写入权，改名后不再是「同名重启」，不清的话要等到期（最长 300 秒）才能续聊。
+7. NAS 上把 `instances/<旧实例名>` 改名成 `instances/<dsh 名>-0`。
+8. `apply` 新清单，把旧 Service 的 selector 改成指向新 Pod（当别名用，登录代理、网关这时都不用改），等就绪。
+
+恢复之后：
+
+9. `route.sh rename <旧实例名> <dsh 名>-0`；确认旧会话能续聊、新会话记在新实例名下、`instances/` 下没有又冒出旧名字的目录。
+10. 登录代理重新渲染后 `apply`（改连 0 号实例），Ingress 换新名字。环境文件里的 `DSH_SERVE_INSTANCE` 已经没用，删掉。
+11. 稳定几天后，删旧的 Deployment、Service、Secret、ConfigMap，去掉路由组件固定地址表里的旧名字。
+
+**回退**（第 11 步之前都可以）：停 StatefulSet 并等 Pod 消失 → 清空新实例名没到期的占用 → 目录改回旧名 → 旧 Service 的 selector 改回 → 旧 Deployment 扩回 1 → `route.sh rename` 改回旧名。登录代理已经改过的，要应用回旧的清单。
+
+**最好写成脚本**：第 5～8 步连着跑，新 Pod 没按时就绪就自动走回退；先在测试环境把切换、回退、再切换各跑一遍。
 
 ## 每个文件做什么
 
@@ -162,7 +207,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 
 - 其他路径都在容器磁盘上，重启即清空。
 - **NAS 断网时整个服务没有响应**，恢复后自动继续（`deploy/acceptance/nas-e2e/cut.sh` 可以复现）。
-- 单副本 + `Recreate`：进程内状态和实例目录只能有一个写者；NAS 用了 `nolock`，文件锁只在本节点有效，不要让两个 Pod 写同一个文件。
+- 每个实例只写自己的 `instances/<实例>/`：StatefulSet 保证同名 Pod 不会同时有两个。NAS 用了 `nolock`，文件锁只在本节点有效，不要让两个 Pod 写同一个文件。
 - 投影缓存放在实例目录里而不是临时盘：放临时盘的话 Pod 一重建，工作台旧会话的标题和统计全丢。
 - 首次部署不用手工建目录：`own-dsh-home` 会建好版本目录并改属主。它以 root 身份在 NAS 上 `chown`，要求 NAS 没有开 root squash。
 - 删除 PVC 不会删数据（PV 是 Retain）。
@@ -269,7 +314,7 @@ deploy/login-url.sh --local       # 打开它给出的 http://localhost:<dsh 端
 
 ## 业务网关要满足什么
 
-业务网关（鉴权、限流、业务协议）各项目不同，不在本仓库里。它经**集群内 Service**（`http://<dsh 名>.<命名空间>.svc.cluster.local`）调 client-api 的 `/v1/*`，公网的 `/v1/` 被登录代理挡掉。网关要做到四件事：
+业务网关（鉴权、限流、业务协议）各项目不同，不在本仓库里。它在集群内经用户路由组件的 Service 调 client-api 的 `/v1/*`（没装路由组件、只有一个实例时，直接用 dsh 的 Service `http://<dsh 名>.<命名空间>.svc.cluster.local`），公网的 `/v1/` 被登录代理挡掉。网关要做到四件事：
 
 1. **带 Bearer key**：每个请求加 `Authorization: Bearer <DSH_SERVE_CLIENT_API_KEY>`。`/v1/*` 只靠这个 key；集群内谁都能连 Service，所以 key 只放在网关和 dsh 容器里（要更强的隔离就开 NetworkPolicy）。
 2. **注入 user**：用网关自己鉴权得到的用户标识覆盖请求里的 `user`（JSON 体或查询参数），不能信客户端传来的值。client-api 按它隔离会话、工作区和附件。

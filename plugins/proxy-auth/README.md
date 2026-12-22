@@ -24,8 +24,8 @@ key 的值在部署的密钥文件里（`DSH_SERVE_PROXY_KEY`），`deploy/web-a
 和其他插件一样从仓库按提交号安装（见 `deploy/README.md`「插件」）：
 
 ```bash
-kubectl -n <命名空间> exec deploy/<Deployment 名> -c dsh -- sh -c 'cd /tmp && dsh plugin --profile web add "<仓库地址>#<40 位提交号>&path:/plugins/proxy-auth"'
-kubectl -n <命名空间> rollout restart deploy/<Deployment 名>
+kubectl -n <命名空间> exec sts/<dsh 名> -c dsh -- sh -c 'cd /tmp && dsh plugin --profile web add "<仓库地址>#<40 位提交号>&path:/plugins/proxy-auth"'
+kubectl -n <命名空间> rollout restart sts/<dsh 名>
 ```
 
 装好后在 dsh 的日志里应当有 `dsh-serve-proxy-auth: 已信任登录代理`。先装插件、再把 Ingress 的后端切到登录代理；顺序反了，切换后到装好之前所有人都进不去。

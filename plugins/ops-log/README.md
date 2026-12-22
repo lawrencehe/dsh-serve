@@ -36,10 +36,10 @@
 
 ## 常用查询
 
-容器里有 node，没有 jq。`<命名空间>`、`<Deployment 名>` 换成自己的，`$L` 是日志目录：
+容器里有 node，没有 jq。`<命名空间>`、`<dsh 名>` 换成自己的，`$L` 是日志目录：
 
 ```bash
-K='kubectl -n <命名空间> exec deploy/<Deployment 名> -c dsh --'
+K='kubectl -n <命名空间> exec sts/<dsh 名> -c dsh --'
 $K sh -c 'L=$DSH_HOME/logs; ls -la $L'                                                   # 每天的文件和体积
 $K sh -c 'L=$DSH_HOME/logs; grep -h "\"source\":\"preset\"" $L/ops-*.jsonl | tail'       # 预设可用性变化
 $K sh -c 'L=$DSH_HOME/logs; grep -h "\"event\":\"failed\"" $L/ops-*.jsonl | tail'        # 插件失败
@@ -61,8 +61,8 @@ $K sh -c 'L=$DSH_HOME/logs; grep -h "\"user\":\"<账号>\"" $L/ops-<日期>.json
 
 ```bash
 node --test plugins/ops-log/tests/
-kubectl -n <命名空间> exec deploy/<Deployment 名> -c dsh -- sh -c 'cd /tmp && dsh plugin --profile web add "<安装地址>"'
-kubectl -n <命名空间> rollout restart deploy/<Deployment 名>   # 新装的包会热加载，重启一次确保干净；换版本则必须重启
+kubectl -n <命名空间> exec sts/<dsh 名> -c dsh -- sh -c 'cd /tmp && dsh plugin --profile web add "<安装地址>"'
+kubectl -n <命名空间> rollout restart sts/<dsh 名>   # 新装的包会热加载，重启一次确保干净；换版本则必须重启
 ```
 
 也可以按本地插件装（不经 Git，适合临时改动）：把本目录拷到容器的 `$DSH_HOME/local-plugins/ops-log`，再 `dsh plugin --profile web add file:$DSH_HOME/local-plugins/ops-log`。注意同一路径的 `file:` 依赖 pnpm 不会重新拷贝，更新时要先 `remove` 再 `add`（`deploy/plugin-release.sh new --local plugins/ops-log` 会这样做）。
