@@ -7,7 +7,7 @@
 #   route.sh remove <实例>                        上面还有用户时拒绝
 #   route.sh rename <旧名> <新名>                 实例改名：登记和上面的用户一起换成新名字；路由组件的实例地址要先认得新名字
 #   route.sh where <用户>
-#   route.sh move <用户> <实例> [--drain 秒]      默认等 缓存秒数 + 300 秒；期间该用户的请求返回 503 user_migrating；Ctrl-C、断线会置回原样
+#   route.sh move <用户> <实例> [--drain 秒]      默认等 缓存秒数 + 300 秒；期间该用户的请求返回 503 user_migrating；Ctrl-C 会置回原样；kubectl 断线不会取消，会照常迁完
 #   route.sh cancel-move <用户>                   取消迁移、置回 active；正在等待的 move 会报错退出
 #   route.sh backfill <实例>                      首次上线前：client_api_conversations 里已有的用户全部登记到该实例
 #   任何命令加 --json 输出 JSON
