@@ -75,6 +75,8 @@ interface Harness {
   /** 假的工作区注册表：目录 → 名称和挂上去的会话 */
   workspaces: Map<string, { title: string; sessions: string[] }>
   addForeignAgent(id: string): FakeAgent
+  /** 工作台点开会话：同样经 ctx.agents.resume 恢复，释放方法被它扔掉 */
+  openInWorkbench(id: string): Promise<FakeAgent>
   /** 业务插件看到的「本轮用户」 */
   turnUser(sessionId: string): string | undefined
   close(): Promise<void>
@@ -143,6 +145,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
   return {
     base: 'http://127.0.0.1:' + port + '/v1', agents, created, mounted, lifecycle, dir, workspaces,
     addForeignAgent: (id) => { const a = new FakeAgent(bus, id, script); agents.set(id, a); return a },
+    openInWorkbench: async (id) => (await (ctx.agents as any).resume({ resumeSessionId: id, setup: async () => {} })).agent,
     turnUser: (id) => (services.dshServeTurnUser as TurnUserService).getUser(id),
     close: async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await rm(dir, { recursive: true, force: true }) },
   }
@@ -335,6 +338,48 @@ test('写入权被别的实例拿走过：释放旧的 Agent、重新恢复再�
     owned = false
     assert.equal((await ask(id)).status, 200)
     assert.deepEqual(h.lifecycle, ['dispose:' + id, 'disposed:' + id, 'resume:' + id])
+    owned = false; answering = true
+    const refused = await ask(id)
+    assert.equal(refused.status, 400)
+    assert.equal(refused.body.code, 'conversation_busy')
+    answering = false
+    assert.equal((await ask(id)).status, 200, '别处答完以后能继续')
+  } finally { await h.close() }
+})
+
+test('L07 工作台打开的 Agent 丢了写入权：释放它、重新恢复再答；它正在回答时不打断；别处正在回答：400', async () => {
+  let owned = true, answering = false
+  const h = await startHarness({
+    config: { idleReleaseMs: 30 },
+    persistence: { holdForTurn: async () => { const ok = owned; owned = true; return ok }, releaseTurn: async () => {} },
+    resumeError: () => answering ? Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' }) : undefined,
+  })
+  const ask = async (id: string) => {
+    const res = await post(h.base + '/chat-messages', { query: '你好', user: 'u-bench', conversation_id: id, inputs: {}, response_mode: 'blocking' })
+    return { status: res.status, body: await res.json() as Record<string, any> }
+  }
+  try {
+    const id = (await ask('')).body.conversation_id as string
+    await waitFor(() => h.lifecycle.includes('disposed:' + id))
+    const bench = await h.openInWorkbench(id)
+    h.lifecycle.length = 0
+    assert.equal((await ask(id)).status, 200)
+    assert.equal(h.agents.get(id), bench, '写入权还在就接着用工作台打开的那个')
+    assert.deepEqual(h.lifecycle, [])
+
+    owned = false; bench.status = 'running'
+    const busy = await ask(id)
+    assert.equal(busy.status, 400, JSON.stringify(busy.body))
+    assert.equal(busy.body.code, 'conversation_busy')
+    assert.deepEqual(h.lifecycle, [], '工作台正在回答，不能释放')
+
+    owned = false; bench.status = 'idle'
+    const back = await ask(id)
+    assert.equal(back.status, 200, JSON.stringify(back.body))
+    assert.deepEqual(h.lifecycle.slice(0, 3), ['dispose:' + id, 'disposed:' + id, 'resume:' + id])
+
+    await waitFor(() => !h.agents.has(id))
+    await h.openInWorkbench(id)
     owned = false; answering = true
     const refused = await ask(id)
     assert.equal(refused.status, 400)

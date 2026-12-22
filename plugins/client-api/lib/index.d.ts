@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis';
+import { type Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type ComponentPayload } from './protocol.ts';
 export * from './protocol.ts';

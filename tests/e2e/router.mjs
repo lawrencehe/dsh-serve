@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 用户路由组件的目标域题目 R01～R17、写入权 L04～L06、并发写 C01 / C03：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
+ * 用户路由组件的目标域题目 R01～R17、写入权 L04～L07、并发写 C01 / C03：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
  * 两个路由副本、假模型。每个实例前面有一个只记日志的转发（「实例前端」），用来判断请求落在了哪个实例、上游有没有被断开。
  *   DSH_BIN=<目标版本的 dsh> DSH_SERVE_TEST_PG_URL=postgres://… node tests/e2e/router.mjs [--keep]
  * 先在 router/ 里 npm ci（node scripts/check.mjs 会做）。没设 DSH_SERVE_TEST_PG_URL 时跳过（CI 里必须设）。
@@ -359,6 +359,19 @@ try {
   })))
   check('C01 dsh-0 回答途中在 dsh-1 改名、反馈：答完之后都还在，这一轮也在', wrote.every((s) => s < 300) && after1.every((a) => a.list.find((c) => c.id === c1x.id)?.name === '回答途中改的名' && a.messages.length === 2 && a.messages[0].feedback?.rating === 'like'), wrote.join(',') + ' ' + JSON.stringify(after1.map((a) => [a.list.find((c) => c.id === c1x.id)?.name, a.messages.map((m) => m.feedback)])))
   check('C01 dsh-0 回答途中在 dsh-1 删除：答完之后不会又冒出来', after1.every((a) => a.list.length > 0 && !a.list.some((c) => c.id === c1y.id)))
+
+  section('L07 工作台点开过的会话，写入权被另一个实例拿走以后回来续聊')
+  const c7 = await askDirect('dsh-1', 'u1', '第1问：L07')
+  const w7 = await writerOf(c7.id)
+  const bench7 = await workbench('dsh-0', c7.id)   // dsh-0 上这个 Agent 是工作台恢复的，client-api 没经手
+  await until(async () => await writerOf(c7.id) !== w7, 10000, '工作台恢复会话、取得写入权')
+  const o7 = await askDirect('dsh-1', 'u1', '第2问：L07 在 dsh-1 上', c7.id)
+  const n7 = await ask(r1, 'u1', '第3问：L07 回到 dsh-0', c7.id)
+  check('L07 不重启就能续聊，接得上', o7.status === 200 && n7.status === 200 && n7.answer.includes('看到3个提问'), o7.status + ' / ' + n7.status + ' ' + (n7.answer || JSON.stringify(n7.body)))
+  bench7.close()
+  const bench7b = await workbench('dsh-0', c7.id)
+  check('L07 工作台再点开，看得到历史', bench7b.snapshot?.type === 'snapshot')
+  bench7b.close()
 
   section('L05 迁移等待期间回答结束，迁完立即续聊')
   const c5 = await ask(r1, 'u1', '第1问：L05')

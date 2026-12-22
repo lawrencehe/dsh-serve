@@ -30,8 +30,8 @@ import { mkdir } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { symbols, type Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentHandle, ResumeAgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
@@ -176,7 +176,7 @@ interface RunningTurn {
 
 interface LiveAgent {
   agent: Agent
-  /** 只有本插件自己创建 / 恢复的 agent 才有；网页端打开的归网页端管，这里不能释放 */
+  /** 只有本插件自己创建 / 恢复的 agent 才有；网页端打开的归网页端管，空闲时不释放（写入权丢了例外，见 agentForTurn） */
   dispose?: () => Promise<void>
   lastUsed: number
 }
@@ -190,7 +190,38 @@ interface TurnLease {
 /** 会话正在别的实例上回答 */
 class ConversationBusy extends Error {}
 
+/**
+ * 各个 Agent 的释放方法。dsh 只把它交给恢复会话的那一方，工作台拿到后就扔掉了，别处也没有接口能按 id 释放；
+ * 所以在 ctx.agents.resume 上记一笔。放模块级：改配置重载本插件后，之前打开的仍找得到。
+ */
+const disposers = new WeakMap<Agent, () => Promise<void>>()
+
+/** 只记录，不改 resume 的行为和归属；本插件加载之前恢复的记不到 */
+function trackResumed(ctx: Context): void {
+  type Registry = { resume(options: ResumeAgentOptions): Promise<AgentHandle> }
+  const service = ctx.agents as unknown as Registry & { [symbols.original]?: Registry }
+  const registry = service[symbols.original] ?? service
+  const { resume } = registry
+  if (typeof resume !== 'function') return
+  ctx.effect(() => {
+    const own = Object.hasOwn(registry, 'resume')
+    // this 要原样传下去：dsh 靠它知道是谁在恢复，Agent 归谁
+    const tracked = async function (this: Registry, options: ResumeAgentOptions): Promise<AgentHandle> {
+      const handle = await resume.call(this, options)
+      disposers.set(handle.agent, () => handle.dispose())
+      return handle
+    }
+    registry.resume = tracked
+    return () => {
+      if (registry.resume !== tracked) return
+      if (own) registry.resume = resume
+      else delete (registry as Partial<Registry>).resume
+    }
+  }, 'client-api.track-resumed')
+}
+
 export function apply(ctx: Context, config: Config): void {
+  trackResumed(ctx)
   const dataDir = config.dataDir || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'client-api')
   // 存哪里由环境变量定，不放配置：部署方覆盖 config 时是整个替换，漏写一项就会悄悄退回文件
   const pgOptions = pgFromEnv(process.env)
@@ -299,6 +330,7 @@ export function apply(ctx: Context, config: Config): void {
   /**
    * 取得这个会话的 Agent，并占住写入权直到这一轮结束。
    * 内存里的 Agent 可能已经过时：用户被迁到别的实例聊过又迁回来，写入权早被那边拿走。这时释放它、从会话日志重新恢复。
+   * 工作台打开的也一样：写入权没了，它再也写不进任何东西，留着只会让用户一直失败。工作台下次用到时会自己重新恢复。
    */
   async function agentForTurn(conversationId: string, isNew: boolean, user: string): Promise<Agent> {
     const id = conversationId as SessionId
@@ -313,10 +345,11 @@ export function apply(ctx: Context, config: Config): void {
       if (await lease()?.holdForTurn?.(id) ?? true) return agent
       // 刚恢复就又被别处接管：说明那边正要回答
       if (attempt > 0) throw new ConversationBusy()
-      const entry = live.get(conversationId)
-      // 工作台打开的 Agent 不归这里管，释放不了
-      if (!entry?.dispose) throw new Error('会话的写入权已被别的实例取得，本实例的工作台还开着它，要重启 dsh 才能恢复')
-      await release(conversationId, entry)
+      // 工作台正用它回答（一次工具调用太久、租约到期才会走到这里）：不打断，等它结束
+      if (agent.status === 'running') throw new ConversationBusy()
+      const dispose = live.get(conversationId)?.dispose ?? disposers.get(agent)
+      if (!dispose) throw new Error('会话的写入权已被别的实例取得，本实例上还有一个在 client-api 加载之前打开的 Agent 占着它，要重启 dsh 才能恢复')
+      await release(conversationId, { agent, dispose, lastUsed: Date.now() })
     }
   }
 
