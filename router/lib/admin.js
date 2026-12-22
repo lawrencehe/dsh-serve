@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
  * 路由表管理（deploy/router/route.sh 调它）。连库参数和路由组件同一组环境变量。
- *   list                                   列出实例：状态、容量、活跃人数、登记人数，以及容量预警
+ *   list                                   列出实例：状态、容量、活跃人数、登记人数，以及容量预警、正在迁移的用户和已持续时长
  *   add <实例> [--capacity N] [--state S]  登记实例（默认 open、容量 DSH_SERVE_ROUTER_DEFAULT_CAPACITY）
  *   open | close | drain <实例>            开关实例：open 接新用户，closed 不接新用户，draining 正在清空
  *   capacity <实例> <N>                    改容量
  *   remove <实例>                          删登记（上面还有用户时拒绝）
  *   rename <旧名> <新名>                   实例改名：登记和上面的用户一起换成新名字（新名字已被占用时拒绝）
  *   where <用户>                           查用户在哪个实例
- *   move <用户> <实例> [--drain 秒]        迁移用户：置 moving → 等缓存过期加 --drain 秒 → 改实例、置回 active
+ *   move <用户> <实例> [--drain 秒]        迁移用户：置 moving → 等缓存过期加 --drain 秒 → 改实例、置回 active；中途中断（Ctrl-C、断线）置回原样
  *   cancel-move <用户>                     迁移中途放弃：置回 active，实例不变
  *   backfill <实例>                        把 client_api_conversations 里已有、还没有路由的用户全部登记到该实例
  * 加 --json 输出 JSON（给脚本用）。
@@ -40,6 +40,9 @@ const positiveInt = (raw, what) => {
         fail(what + ' 应为正整数：' + raw);
     return n;
 };
+// 终端断开后写不出去：不能让这个错误把进程带走，move 还要把路由置回去
+for (const s of [process.stdout, process.stderr])
+    s.on('error', () => { });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (!command || command === 'help' || command === '--help') {
     console.log('用法：route.sh <list|add|open|close|drain|capacity|remove|rename|where|move|cancel-move|backfill> …（见 deploy/router/README.md）');
@@ -62,10 +65,13 @@ async function main() {
         case 'list': {
             const loads = await store.loads(config.activeDays);
             const status = capacityStatus(loads, config.alertRatio);
+            const moving = await store.movingUsers();
             const lines = ['实例            状态      容量  活跃  登记', ...loads.map((l) => l.instance.padEnd(16) + l.state.padEnd(9) + String(l.capacity).padStart(5) + String(l.active).padStart(6) + String(l.total).padStart(6))];
             const note = { ok: '正常', low: '预警：剩余名额低于总容量的 ' + Math.round(config.alertRatio * 100) + '%，该加实例了', full: '已满：新用户仍会分配，但实例已超容量，立即加实例', none: '没有 open 实例：新用户会被拒绝（503）' }[status.level];
             lines.push('', `open 实例合计：容量 ${status.capacity}，活跃 ${status.active}（最近 ${config.activeDays} 天），剩余 ${status.remaining}。${note}`);
-            out(lines.join('\n'), { instances: loads, status, activeDays: config.activeDays, alertRatio: config.alertRatio });
+            if (moving.length)
+                lines.push('', `正在迁移 ${moving.length} 人（期间请求返回 503；没有 move 在跑就是卡住了，用 cancel-move 恢复）：`, ...moving.map((m) => `  ${m.user}  在 ${m.instance}，已 ${m.seconds} 秒`));
+            out(lines.join('\n'), { instances: loads, status, moving, activeDays: config.activeDays, alertRatio: config.alertRatio });
             return;
         }
         case 'add': {
@@ -148,29 +154,53 @@ async function main() {
             const drain = flags.has('drain') ? Number(flags.get('drain')) : 300;
             if (!Number.isFinite(drain) || drain < 0)
                 fail('--drain 应为不小于 0 的秒数');
-            await store.beginMove(user);
+            // 先接管信号再置 moving：中断时要把路由置回去。断线是 SIGHUP；用 on 不用 once，连着来两个信号也要等置回做完
+            let interrupted = false;
+            for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'])
+                process.on(s, () => { interrupted = true; });
+            const move = await store.beginMove(user);
+            if (!move)
+                return fail(user + ' 的路由不见了，没有迁移');
+            const from = move.route.instance, { token } = move;
+            const lost = async () => {
+                const now = await store.lookup(user);
+                return fail(!now || now.state === 'active'
+                    ? `没有迁移：等待期间被取消了，${user} 在 ${now?.instance ?? '（没有路由）'}`
+                    : `没有迁移：等待期间路由被别的操作改过（另一个 move 或 rename），${user} 仍是 moving、在 ${now.instance}；没有别的 move 在跑就用 cancel-move 恢复`);
+            };
             const waitMs = (config.cacheSeconds + drain) * 1000;
             if (!json)
-                console.log(`${user}：${before.instance} → ${target}，已置为 moving（期间该用户的请求返回 503），等 ${config.cacheSeconds + drain} 秒（缓存 ${config.cacheSeconds} + 回答收尾 ${drain}）…`);
-            let interrupted = false;
-            const onSignal = () => { interrupted = true; };
-            process.once('SIGINT', onSignal);
-            process.once('SIGTERM', onSignal);
+                console.log(`${user}：${from} → ${target}，已置为 moving（期间该用户的请求返回 503），等 ${config.cacheSeconds + drain} 秒（缓存 ${config.cacheSeconds} + 回答收尾 ${drain}）…`);
             const end = Date.now() + waitMs;
-            while (Date.now() < end && !interrupted)
+            for (let i = 1; Date.now() < end && !interrupted; i += 1) {
                 await sleep(Math.min(200, end - Date.now()));
-            if (interrupted) {
-                await store.cancelMove(user);
-                fail('中途中断：已置回 active，仍在 ' + before.instance);
+                // 约每秒看一眼有没有被取消，不用等满；库一时不通就接着等，最后一步还会再核对
+                if (i % 5 === 0 && !await store.moveActive(user, token).catch(() => true))
+                    return await lost();
             }
-            await store.finishMove(user, target);
-            out(`${user} 已迁到 ${target}`, { user, from: before.instance, to: target, moved: true });
+            if (interrupted) {
+                let undone;
+                for (let i = 0; undone === undefined; i += 1) {
+                    undone = await store.cancelMove(user, token).catch(async (e) => { if (i >= 4)
+                        throw e; await sleep(2000); return undefined; });
+                }
+                if (!undone)
+                    return await lost();
+                return fail('中途中断：已置回 active，仍在 ' + from);
+            }
+            if (!await store.finishMove(user, from, target, token))
+                return await lost();
+            out(`${user} 已迁到 ${target}`, { user, from, to: target, moved: true });
             return;
         }
         case 'cancel-move': {
             need(1, 'cancel-move <用户>');
-            await store.cancelMove(rest[0]);
-            out(rest[0] + ' 已置回 active', { user: rest[0] });
+            if (!await store.cancelMove(rest[0])) {
+                const now = await store.lookup(rest[0]);
+                return fail(now ? `${rest[0]} 没有在迁移，现在在 ${now.instance}` : rest[0] + ' 还没有分配实例');
+            }
+            const kept = await store.lookup(rest[0]);
+            out(`${rest[0]} 已置回 active，仍在 ${kept?.instance}`, { user: rest[0], instance: kept?.instance, cancelled: true });
             return;
         }
         case 'backfill': {
@@ -189,7 +219,7 @@ try {
     await main();
 }
 catch (e) {
-    console.error(e instanceof Error ? e.message : String(e));
+    console.error((e instanceof Error ? e.message : String(e)) + (command === 'move' ? '\n迁移没有确认完成，用户可能停在 moving（请求一直 503）：用 list 看，用 cancel-move 恢复' : ''));
     process.exitCode = 1;
 }
 finally {

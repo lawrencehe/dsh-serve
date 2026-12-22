@@ -47,6 +47,16 @@ export class RouteStore {
       );
       CREATE INDEX IF NOT EXISTS router_user_routes_instance_seen_idx ON router_user_routes (instance, last_seen_at)`);
     }
+    /**
+     * 正在迁移的，以及上次以来改过的路由，供路由副本核对缓存。往前多看 60 秒：防止和正在提交的改动擦肩而过。
+     * 返回的 now 是库的时钟，下次原样传回来；第一次不传，只返回正在迁移的。
+     */
+    async changedRoutes(since) {
+        const { rows } = await this.pool.query(`
+      SELECT now()::text AS now, r.user_id AS "user", r.instance, r.state FROM (SELECT 1) one
+      LEFT JOIN router_user_routes r ON r.state = 'moving' OR r.updated_at > $1::timestamptz - interval '60 seconds'`, [since ?? null]);
+        return { now: rows[0].now, routes: rows.flatMap((r) => r.user === null ? [] : [{ user: r.user, instance: r.instance, state: r.state }]) };
+    }
     async ping() { await this.pool.query('SELECT 1'); }
     async close() { await this.pool.end(); }
     async lookup(user) {
@@ -167,19 +177,38 @@ export class RouteStore {
             client.release();
         }
     }
-    /** 迁移第一步：置为 moving。返回原来的路由 */
+    /**
+     * 迁移第一步：置为 moving。返回原来的路由，以及这次迁移的标记（置 moving 的时刻）。
+     * 后面几步都凭标记：被 cancel-move 撤销、或者又被另一个 move 接手之后，这一次就不能再改路由。
+     */
     async beginMove(user) {
         const { rows } = await this.pool.query(`UPDATE router_user_routes SET state = 'moving', updated_at = now()
-      WHERE user_id = $1 RETURNING user_id, instance, state, last_seen_at, assigned_at`, [user]);
-        return rows[0] && toRoute(rows[0]);
+      WHERE user_id = $1 RETURNING user_id, instance, state, last_seen_at, assigned_at, updated_at::text AS token`, [user]);
+        return rows[0] && { route: toRoute(rows[0]), token: rows[0].token };
     }
-    /** 迁移最后一步：改实例、置回 active */
-    async finishMove(user, instance) {
-        await this.pool.query(`UPDATE router_user_routes SET instance = $2, state = 'active', assigned_at = now(), updated_at = now() WHERE user_id = $1`, [user, instance]);
+    /** 这次迁移还在不在 */
+    async moveActive(user, token) {
+        const { rowCount } = await this.pool.query("SELECT 1 FROM router_user_routes WHERE user_id = $1 AND state = 'moving' AND updated_at = $2::timestamptz", [user, token]);
+        return (rowCount ?? 0) > 0;
     }
-    /** 撤销迁移：置回 active，实例不变 */
-    async cancelMove(user) {
-        await this.pool.query(`UPDATE router_user_routes SET state = 'active', updated_at = now() WHERE user_id = $1`, [user]);
+    /** 迁移最后一步：改实例、置回 active。返回 false 表示这次迁移已经不在了，什么都没改 */
+    async finishMove(user, from, to, token) {
+        const r = await this.pool.query(`UPDATE router_user_routes SET instance = $3, state = 'active', assigned_at = now(), updated_at = now()
+      WHERE user_id = $1 AND instance = $2 AND state = 'moving' AND updated_at = $4::timestamptz`, [user, from, to, token]);
+        return (r.rowCount ?? 0) > 0;
+    }
+    /** 撤销迁移：置回 active，实例不变。给了 token 就只撤销那一次。返回 false 表示没有可撤销的 */
+    async cancelMove(user, token) {
+        const r = await this.pool.query(`UPDATE router_user_routes SET state = 'active', updated_at = now()
+      WHERE user_id = $1 AND state = 'moving' AND ($2::timestamptz IS NULL OR updated_at = $2::timestamptz)`, [user, token ?? null]);
+        return (r.rowCount ?? 0) > 0;
+    }
+    /** 正在迁移的用户和已持续的秒数，最久的在前 */
+    async movingUsers() {
+        const { rows } = await this.pool.query(`
+      SELECT user_id AS "user", instance, floor(extract(epoch FROM now() - updated_at))::int AS seconds
+      FROM router_user_routes WHERE state = 'moving' ORDER BY updated_at, user_id`);
+        return rows;
     }
     /** 首次上线前回填：client_api_conversations 里已有的用户全部登记到 instance，已有路由的不动。返回新登记的人数 */
     async backfill(instance) {

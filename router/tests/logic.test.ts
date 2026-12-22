@@ -25,6 +25,20 @@ test('X-User-Id：没有为空串，重复、过长、控制字符都不合法',
   assert.deepEqual(userIdOf({ 'x-user-id': '用户-1_A' }), { user: '用户-1_A' })
 })
 
+test('路由缓存核对：正在迁移的删掉，换了实例的换成新的，其余不动', () => {
+  const cache = new RouteCache(1000)
+  for (const u of ['stay', 'moving', 'moved']) cache.set(u, 'dsh-0', 0, 0)
+  cache.reconcile([
+    { user: 'stay', instance: 'dsh-0', state: 'active' }, { user: 'moving', instance: 'dsh-0', state: 'moving' },
+    { user: 'moved', instance: 'dsh-1', state: 'active' }, { user: 'other', instance: 'dsh-1', state: 'active' },
+  ], 5000)
+  assert.equal(cache.get('stay', 5000)?.route.instance, 'dsh-0')
+  assert.equal(cache.get('stay', 5000)?.fresh, false)
+  assert.equal(cache.get('moving', 5000), undefined)
+  assert.equal(cache.get('moved', 5000)?.route.instance, 'dsh-1')
+  assert.equal(cache.get('other', 5000), undefined)
+})
+
 test('只有 GET /v1/parameters 和 /v1/info 可以不带用户', () => {
   assert.equal(isStaticPath('GET', '/v1/parameters?user=x'), true)
   assert.equal(isStaticPath('GET', '/v1/info/'), true)

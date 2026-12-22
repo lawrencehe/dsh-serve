@@ -61,7 +61,8 @@ export function capacityStatus(loads, alertRatio) {
     return { capacity, active, remaining, level };
 }
 /**
- * 路由缓存：只放 active 的路由。过期的条目不删，库连不上时还拿来用（库恢复后照常以库为准）。
+ * 路由缓存：只放 active 的路由。过期的条目不删，库连不上时还拿来用（库恢复后照常以库为准）；
+ * 所以库通着的时候要拿库里的改动来核对（reconcile），不然留下的可能是用户迁走之前的实例。
  * 条目数有上限，超出时丢最久没用的。
  */
 export class RouteCache {
@@ -85,6 +86,18 @@ export class RouteCache {
         while (this.map.size > this.maxEntries)
             this.map.delete(this.map.keys().next().value);
         return route;
+    }
+    /** 库里改过的路由：正在迁移的删掉，换了实例的换成新的；没缓存过的不管 */
+    reconcile(routes, now) {
+        for (const r of routes) {
+            const cached = this.map.get(r.user);
+            if (!cached)
+                continue;
+            if (r.state === 'moving')
+                this.map.delete(r.user);
+            else if (cached.instance !== r.instance)
+                this.set(r.user, r.instance, cached.seenAt, now);
+        }
     }
     delete(user) { this.map.delete(user); }
     get size() { return this.map.size; }

@@ -24,6 +24,18 @@ export declare class RouteStore {
     });
     /** 建表；可以重复调用。advisory lock 让同时启动的副本排队 */
     init(): Promise<void>;
+    /**
+     * 正在迁移的，以及上次以来改过的路由，供路由副本核对缓存。往前多看 60 秒：防止和正在提交的改动擦肩而过。
+     * 返回的 now 是库的时钟，下次原样传回来；第一次不传，只返回正在迁移的。
+     */
+    changedRoutes(since?: string): Promise<{
+        now: string;
+        routes: {
+            user: string;
+            instance: string;
+            state: Route['state'];
+        }[];
+    }>;
     ping(): Promise<void>;
     close(): Promise<void>;
     lookup(user: string): Promise<Route | undefined>;
@@ -61,12 +73,26 @@ export declare class RouteStore {
     } | {
         result: 'missing' | 'exists';
     }>;
-    /** 迁移第一步：置为 moving。返回原来的路由 */
-    beginMove(user: string): Promise<Route | undefined>;
-    /** 迁移最后一步：改实例、置回 active */
-    finishMove(user: string, instance: string): Promise<void>;
-    /** 撤销迁移：置回 active，实例不变 */
-    cancelMove(user: string): Promise<void>;
+    /**
+     * 迁移第一步：置为 moving。返回原来的路由，以及这次迁移的标记（置 moving 的时刻）。
+     * 后面几步都凭标记：被 cancel-move 撤销、或者又被另一个 move 接手之后，这一次就不能再改路由。
+     */
+    beginMove(user: string): Promise<{
+        route: Route;
+        token: string;
+    } | undefined>;
+    /** 这次迁移还在不在 */
+    moveActive(user: string, token: string): Promise<boolean>;
+    /** 迁移最后一步：改实例、置回 active。返回 false 表示这次迁移已经不在了，什么都没改 */
+    finishMove(user: string, from: string, to: string, token: string): Promise<boolean>;
+    /** 撤销迁移：置回 active，实例不变。给了 token 就只撤销那一次。返回 false 表示没有可撤销的 */
+    cancelMove(user: string, token?: string): Promise<boolean>;
+    /** 正在迁移的用户和已持续的秒数，最久的在前 */
+    movingUsers(): Promise<{
+        user: string;
+        instance: string;
+        seconds: number;
+    }[]>;
     /** 首次上线前回填：client_api_conversations 里已有的用户全部登记到 instance，已有路由的不动。返回新登记的人数 */
     backfill(instance: string): Promise<{
         added: number;

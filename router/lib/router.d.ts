@@ -25,6 +25,9 @@ export declare class Router {
     /** 后台探库的结果：undefined 还没探过；/readyz 和取路由都只读它，不在请求里同步等库 */
     private dbOk;
     private probing;
+    /** 上次核对缓存时库的时钟 */
+    private syncedAt;
+    private syncing;
     private readonly config;
     private readonly store;
     private readonly log;
@@ -37,6 +40,11 @@ export declare class Router {
      * 不能让 /readyz 跟着等（就绪探针默认 1 秒超时，会把所有副本一起摘掉）。上一次还没结束就跳过这一轮。
      */
     private probeDb;
+    /**
+     * 用库里的改动核对缓存。过期的条目要留到库断的时候用，可是用户迁走以后不一定再发请求，
+     * 不核对的话，库一断就会把他转回旧实例。失败不要紧，下次从上次成功的时刻接着看。
+     */
+    private syncCache;
     private setDb;
     private periodic;
     /** 容量告警：low 预警、full 升级；同一级别每分钟最多一条 */

@@ -35,6 +35,9 @@ export class Router {
     /** 后台探库的结果：undefined 还没探过；/readyz 和取路由都只读它，不在请求里同步等库 */
     dbOk;
     probing = false;
+    /** 上次核对缓存时库的时钟 */
+    syncedAt;
+    syncing = false;
     config;
     store;
     log;
@@ -60,6 +63,8 @@ export class Router {
         void this.probeDb();
         this.timers.push(setInterval(() => { void this.periodic(); }, this.config.checkSeconds * 1000).unref());
         this.timers.push(setInterval(() => { void this.probeDb(); }, this.config.probeSeconds * 1000).unref());
+        // move 至少等一个缓存周期，每个周期核对两次：迁完之前每个副本都已经知道
+        this.timers.push(setInterval(() => { void this.syncCache(); }, Math.max(500, this.config.cacheSeconds * 500)).unref());
         return port;
     }
     /** 建表；库没起来就每 2 秒重试，期间新用户返回 503、/readyz 不就绪 */
@@ -67,6 +72,7 @@ export class Router {
         for (let attempt = 1; !this.shuttingDown; attempt += 1) {
             try {
                 await this.store.init();
+                this.syncedAt = (await this.store.changedRoutes()).now; // 这时缓存还是空的，从现在开始核对就不会漏
                 this.initialized = true;
                 this.log({ level: 'info', event: 'store_ready' });
                 await this.periodic();
@@ -99,6 +105,24 @@ export class Router {
         finally {
             clearTimeout(timer);
             this.probing = false;
+        }
+    }
+    /**
+     * 用库里的改动核对缓存。过期的条目要留到库断的时候用，可是用户迁走以后不一定再发请求，
+     * 不核对的话，库一断就会把他转回旧实例。失败不要紧，下次从上次成功的时刻接着看。
+     */
+    async syncCache() {
+        if (this.syncing || !this.initialized || this.dbOk === false)
+            return;
+        this.syncing = true;
+        try {
+            const { now, routes } = await this.store.changedRoutes(this.syncedAt);
+            this.cache.reconcile(routes, Date.now());
+            this.syncedAt = now;
+        }
+        catch { /* 库不通由探库记日志 */ }
+        finally {
+            this.syncing = false;
         }
     }
     setDb(ok, e) {
@@ -285,9 +309,10 @@ export class Router {
         catch (e) {
             if (e instanceof Reject)
                 throw e;
-            if (cached) {
-                this.log({ level: 'warn', event: 'store_unavailable_using_cache', user, instance: cached.route.instance, error: errText(e) });
-                return cached.route.instance;
+            const kept = this.cache.get(user, now); // 重新取：等库的时候可能刚核对过
+            if (kept) {
+                this.log({ level: 'warn', event: 'store_unavailable_using_cache', user, instance: kept.route.instance, error: errText(e) });
+                return kept.route.instance;
             }
             this.log({ level: 'warn', event: 'store_unavailable', user, error: errText(e) });
             throw new Reject(503, 'route_unavailable', '路由表暂时不可用，请稍后重试', { 'retry-after': String(this.config.retryAfterSeconds) });

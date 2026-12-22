@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 用户路由组件的目标域题目 R01～R17、写入权 L04～L07、并发写 C01 / C03：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
+ * 用户路由组件的目标域题目 R01～R20、写入权 L04～L07、并发写 C01 / C03：两个真实 dsh 实例（session-postgres + client-api，共用一个测试库和一个工作目录）、
  * 两个路由副本、假模型。每个实例前面有一个只记日志的转发（「实例前端」），用来判断请求落在了哪个实例、上游有没有被断开。
  *   DSH_BIN=<目标版本的 dsh> DSH_SERVE_TEST_PG_URL=postgres://… node tests/e2e/router.mjs [--keep]
  * 先在 router/ 里 npm ci（node scripts/check.mjs 会做）。没设 DSH_SERVE_TEST_PG_URL 时跳过（CI 里必须设）。
@@ -123,11 +123,12 @@ function makeRouter(name, extra = {}) {
 }
 
 // ---------- 管理脚本 ----------
-function route(args, extraEnv = {}) {
+function route(args, extraEnv = {}, onChild) {
   return new Promise((resolve) => {
     const child = spawn('bash', [join(ROOT, 'deploy/router/route.sh'), '--local', ...args, '--json'], {
       env: { PATH: process.env.PATH, ...pgEnv(), DSH_SERVE_ROUTER_CACHE_SECONDS: String(CACHE_SECONDS), ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'],
     })
+    onChild?.(child)
     let out = '', err = ''
     child.stdout.on('data', (d) => { out += d }); child.stderr.on('data', (d) => { err += d })
     child.on('exit', (code) => { let json = null; try { json = JSON.parse(out.trim().split('\n').at(-1)) } catch { /* 不是 JSON */ } resolve({ code, json, out, err }) })
@@ -441,6 +442,54 @@ try {
   unholePg()
   const back17 = await until(async () => { const r = await ask(r1, 'u-hole', '第1问：黑洞过去了'); return r.status === 200 && r }, 20000, '黑洞过去后新用户能分配')
   check('R17 黑洞过去后新用户正常分配', back17.status === 200 && !!(await routeOf('u-hole')))
+
+  section('R18 用户迁走以后库断开')
+  for (const r of [r1, r2]) await ask(r, 'u18', '第1问：两个副本都有缓存')
+  const from18 = (await routeOf('u18')).instance, to18 = from18 === 'dsh-0' ? 'dsh-1' : 'dsh-0'
+  const move18 = await route(['move', 'u18', to18, '--drain', '1'])   // 期间和之后都没有请求，缓存里只有迁走之前的
+  await ask(r1, 'u4', '第6问：没迁移的用户', a4.id)
+  const n18 = fronts[from18].of('u18').length
+  cutPg()
+  await sleep(CACHE_SECONDS * 1000 + 500)
+  const down18 = [await ask(r1, 'u18', '第1问：库断了'), await ask(r2, 'u18', '第1问：库断了')]
+  const stay18 = await ask(r1, 'u4', '第7问：库断了', a4.id)
+  check('R18 库断开时，已迁走的用户不会被转回旧实例', move18.code === 0 && fronts[from18].of('u18').length === n18, down18.map((r) => r.status + ' ' + (r.body.code ?? '')).join(' / '))
+  check('R18 没迁移的用户照常', stay18.status === 200, String(stay18.status))
+  pgDown = false
+  const back18 = await until(async () => { const r = await ask(r1, 'u18', '第1问：库恢复了'); return r.status === 200 && r }, 20000, '库恢复')
+  check('R18 库恢复后在新实例上', back18.status === 200 && fronts[to18].of('u18').length > 0 && fronts[from18].of('u18').length === n18)
+
+  section('R19 取消正在等待的迁移')
+  const isMoving = (user) => until(async () => (await routeOf(user)).state === 'moving', 10000, user + ' 置为 moving')
+  const t19 = Date.now()
+  const move19 = route(['move', 'u18', from18, '--drain', '6'])
+  await isMoving('u18')
+  const cancel19 = await route(['cancel-move', 'u18'])
+  const done19 = await move19, ms19 = Date.now() - t19
+  check('R19 cancel-move 之后不会再迁走，move 报告被取消、不等满', cancel19.code === 0 && done19.code !== 0 && !done19.json?.moved && done19.err.includes('取消') && (await routeOf('u18')).instance === to18 && (await routeOf('u18')).state === 'active' && ms19 < 7000, ms19 + ' ms ' + done19.code + ' ' + done19.out + done19.err)
+  const idle19 = await route(['cancel-move', 'u18'])
+  check('R19 没有在迁移时 cancel-move 如实说', idle19.code !== 0 && idle19.err.includes('没有在迁移'), idle19.out + idle19.err)
+  const first19 = route(['move', 'u18', from18, '--drain', '3'])
+  await isMoving('u18')
+  await route(['cancel-move', 'u18'])
+  const second19 = route(['move', 'u18', from18, '--drain', '8'])
+  await isMoving('u18')
+  const lost19 = await first19
+  check('R19 取消后又发起一次：前一个 move 不会提前改掉后一个的路由', lost19.code !== 0 && (await routeOf('u18')).state === 'moving' && (await routeOf('u18')).instance === to18, lost19.out + lost19.err)
+  await route(['cancel-move', 'u18']); await second19
+
+  section('R20 move 等待期间断线')
+  let child20
+  const move20 = route(['move', 'u18', from18, '--drain', '60'], {}, (c) => { child20 = c })
+  await isMoving('u18')
+  await sleep(1200)
+  const list20 = (await route(['list'])).json?.moving
+  check('R20 list 列出正在迁移的用户和已持续时长', list20?.length === 1 && list20[0].user === 'u18' && list20[0].instance === to18 && list20[0].seconds >= 1 && list20[0].seconds < 30, JSON.stringify(list20))
+  child20.kill('SIGHUP')
+  const done20 = await move20
+  const row20 = await routeOf('u18')
+  check('R20 收到 SIGHUP：置回 active，仍在原实例，用户马上能用', done20.code === 1 && row20.state === 'active' && row20.instance === to18 && (await ask(r1, 'u18', '第1问：断线以后')).status === 200, done20.code + ' ' + done20.err + JSON.stringify(row20))
+  await route(['cancel-move', 'u18'])
 
   section('R14 容量预警和满了照分')
   const loads = (await route(['list'])).json.instances
