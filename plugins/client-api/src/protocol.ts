@@ -266,6 +266,15 @@ export function bearerMatches(header: string | undefined, expected: string, equa
   return a.length === b.length && equal(a, b)
 }
 
+/**
+ * 请求头 X-User-Id 和请求里的 user 是不是同一个人。没带头（不经过路由组件的调用方）算一致。
+ * Node 按 latin1 读请求头，非 ASCII 的用户 id 再按 UTF-8 解一次。同名的头出现多次时 Node 会拼成一个，自然对不上。
+ */
+export function userHeaderMatches(header: string | string[] | undefined, user: string): boolean {
+  const value = String(header ?? '').trim()
+  return !value || value === user || Buffer.from(value, 'latin1').toString('utf8') === user
+}
+
 /** 分页参数：limit 夹在 [1, max]，非法值取默认 */
 export function clampLimit(raw: string | null, fallback = 20, max = 100): number {
   const n = Number(raw)

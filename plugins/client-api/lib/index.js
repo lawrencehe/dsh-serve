@@ -33,7 +33,7 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import z from '@deepseek-ai/schemastery';
-import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componentText, contextBlock, conversationItem, conversationName, emittedComponent, errorBody, messageItem, partsToEvents, refs, SSE_PING, sseFrame, usageMetadata, } from "./protocol.js";
+import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componentText, contextBlock, conversationItem, conversationName, emittedComponent, errorBody, messageItem, partsToEvents, refs, SSE_PING, sseFrame, usageMetadata, userHeaderMatches, } from "./protocol.js";
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem } from "./files.js";
 import { PgConversationStore, pgFromEnv } from "./pg-store.js";
 import { ConversationStore, userKey } from "./store.js";
@@ -519,6 +519,12 @@ export function apply(ctx, config) {
         const body = method === 'POST' || method === 'DELETE' ? await readJson(req, config.maxBodyBytes) : {};
         const user = str(body.user) || q.get('user') || '';
         let m;
+        // 路由组件按请求头选实例，这里按 user 取数据：两个不是同一个人就不能往下走。只看真正用来取数据的那个 user；
+        // 静态接口不用 user，查询参数里带什么都不管
+        if (user && /^\/(chat-messages|conversations|messages)(\/|$)/.test(path) && !userHeaderMatches(req.headers['x-user-id'], user)) {
+            ctx.logger.warn('client-api: X-User-Id 和 user 不一致，拒绝 %s %s', method, path);
+            return sendError(res, 400, 'user_mismatch', 'X-User-Id does not match user');
+        }
         if (method === 'POST' && path === '/chat-messages') {
             const turn = chatMessages(res, body);
             active.add(turn);

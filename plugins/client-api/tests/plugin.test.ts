@@ -344,6 +344,38 @@ test('写入权被别的实例拿走过：释放旧的 Agent、重新恢复再�
   } finally { await h.close() }
 })
 
+test('U01 X-User-Id 和 user 不一致：400，数据不动；没带这个头、两者相同、不用 user 的接口都照旧', async () => {
+  const s = await startHarness()
+  const as = (id: string): Record<string, string> => ({ ...H, 'x-user-id': id })
+  try {
+    const first = await post(s.base + '/chat-messages', { query: '你好', user: 'ua', conversation_id: '', response_mode: 'blocking' }, as('ua'))
+    assert.equal(first.status, 200)
+    const cid = (await first.json() as Record<string, any>).conversation_id as string
+    const list = (headers: Record<string, string>, user = 'ua') => fetch(s.base + '/conversations?user=' + encodeURIComponent(user), { headers })
+    const mid = ((await (await fetch(s.base + '/messages?user=ua&conversation_id=' + cid, { headers: H })).json()) as Record<string, any>).data[0].id as string
+    const send = (method: string, path: string, body?: unknown) => fetch(s.base + path, { method, headers: as('ub'), ...(body ? { body: JSON.stringify(body) } : {}) })
+    const rejected = {
+      chat: await send('POST', '/chat-messages', { query: '冒充', user: 'ua', conversation_id: cid, response_mode: 'streaming' }),
+      stop: await send('POST', '/chat-messages/t1/stop', { user: 'ua' }),
+      list: await send('GET', '/conversations?user=ua'),
+      messages: await send('GET', '/messages?user=ua&conversation_id=' + cid),
+      rename: await send('POST', '/conversations/' + cid + '/name', { user: 'ua', name: '被改了' }),
+      feedback: await send('POST', '/messages/' + mid + '/feedbacks', { user: 'ua', rating: 'like' }),
+      delete: await send('DELETE', '/conversations/' + cid, { user: 'ua' }),
+    }
+    for (const [name, r] of Object.entries(rejected)) {
+      assert.equal(r.status, 400, name)
+      assert.equal((await r.json() as Record<string, any>).code, 'user_mismatch', name)
+    }
+    const kept = (await (await list(H)).json() as Record<string, any>).data
+    assert.equal(kept.length, 1)
+    assert.notEqual(kept[0].name, '被改了')
+    assert.equal((await list(as('ua'))).status, 200)
+    assert.equal((await list(as(Buffer.from('用户甲').toString('latin1')), '用户甲')).status, 200, '非 ASCII 的用户 id')
+    for (const path of ['/parameters?user=guest', '/info?user=guest']) assert.equal((await fetch(s.base + path, { headers: as('ua') })).status, 200, path)
+  } finally { await s.close() }
+})
+
 test('同一会话上一轮没结束时再发：400 conversation_busy', async () => {
   const s = await startHarness({ script: () => ({ chunks: ['a', 'b', 'c'], delayMs: 30 }) })
   try {

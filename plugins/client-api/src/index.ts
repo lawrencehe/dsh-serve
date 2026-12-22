@@ -44,7 +44,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
 import {
   bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componentText, contextBlock, conversationItem, conversationName,
-  emittedComponent, errorBody, messageItem, partsToEvents, refs, SSE_PING, sseFrame, usageMetadata,
+  emittedComponent, errorBody, messageItem, partsToEvents, refs, SSE_PING, sseFrame, usageMetadata, userHeaderMatches,
   type ComponentPayload, type StreamPart, type TurnRefs,
 } from './protocol.ts'
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem, type Attachments, type StoredFile } from './files.ts'
@@ -539,6 +539,12 @@ export function apply(ctx: Context, config: Config): void {
     const body = method === 'POST' || method === 'DELETE' ? await readJson(req, config.maxBodyBytes) : {}
     const user = str(body.user) || q.get('user') || ''
     let m: RegExpMatchArray | null
+    // 路由组件按请求头选实例，这里按 user 取数据：两个不是同一个人就不能往下走。只看真正用来取数据的那个 user；
+    // 静态接口不用 user，查询参数里带什么都不管
+    if (user && /^\/(chat-messages|conversations|messages)(\/|$)/.test(path) && !userHeaderMatches(req.headers['x-user-id'], user)) {
+      ctx.logger.warn('client-api: X-User-Id 和 user 不一致，拒绝 %s %s', method, path)
+      return sendError(res, 400, 'user_mismatch', 'X-User-Id does not match user')
+    }
 
     if (method === 'POST' && path === '/chat-messages') {
       const turn = chatMessages(res, body)

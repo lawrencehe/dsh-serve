@@ -118,5 +118,10 @@ export declare function contextBlock(inputs: Record<string, unknown> | undefined
 export declare function conversationName(query: string, maxChars?: number): string;
 /** 从 Authorization 头取 Bearer key，与期望值做常量时间比较 */
 export declare function bearerMatches(header: string | undefined, expected: string, equal: (a: Buffer, b: Buffer) => boolean): boolean;
+/**
+ * 请求头 X-User-Id 和请求里的 user 是不是同一个人。没带头（不经过路由组件的调用方）算一致。
+ * Node 按 latin1 读请求头，非 ASCII 的用户 id 再按 UTF-8 解一次。同名的头出现多次时 Node 会拼成一个，自然对不上。
+ */
+export declare function userHeaderMatches(header: string | string[] | undefined, user: string): boolean;
 /** 分页参数：limit 夹在 [1, max]，非法值取默认 */
 export declare function clampLimit(raw: string | null, fallback?: number, max?: number): number;

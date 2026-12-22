@@ -70,6 +70,8 @@ try {
   check('别人看不了消息', (await get('/v1/messages?user=ub&conversation_id=' + cid)).status === 404)
   check('别人续不了', (await ask('ub', '第3问：冒充', cid)).status === 404)
   check('别人改不了名、删不了', (await post('/v1/conversations/' + cid + '/name', { user: 'ub', name: 'x' })).status === 404 && await del(cid, 'ub') === 404)
+  const listAs = async (header, user) => (await get('/v1/conversations?limit=20&user=' + user, { ...auth, 'x-user-id': header })).status
+  check('X-User-Id 和 user 不是同一个人 400，相同 200', await listAs('ub', 'ua') === 400 && await listAs('ua', 'ua') === 200)
   check('每个用户有自己的工作目录', existsSync(join(env.workspace, 'users/ua')) && existsSync(join(env.workspace, 'users/uc')))
 
   section('5 会话管理')

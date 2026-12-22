@@ -318,7 +318,7 @@ deploy/login-url.sh --local       # 打开它给出的 http://localhost:<dsh 端
 
 1. **带 Bearer key**：每个请求加 `Authorization: Bearer <DSH_SERVE_CLIENT_API_KEY>`。`/v1/*` 只靠这个 key；集群内谁都能连 Service，所以 key 只放在网关和 dsh 容器里（要更强的隔离就开 NetworkPolicy）。
 2. **注入 user**：用网关自己鉴权得到的用户标识覆盖请求里的 `user`（JSON 体或查询参数），不能信客户端传来的值。client-api 按它隔离会话、工作区和附件。
-3. **上传带 `X-User-Id`**：`POST /v1/files/upload`（multipart）的用户只认这个请求头，表单里的 `user` 会被忽略。
+3. **上传带 `X-User-Id`**：`POST /v1/files/upload`（multipart）的用户只认这个请求头，表单里的 `user` 会被忽略。其他接口带了这个头时，必须和注入的 `user` 相同，否则返回 `400 user_mismatch`；经用户路由组件时每个请求都要带。
 4. **SSE 字节级透传**：流式回答不缓冲、不改写、不重新分帧（关掉响应缓冲和压缩，读到多少转多少），超时按长连接放宽；负载均衡的空闲超时也要够长。
 
 换接口 key：改密钥文件 → `deploy/secrets.sh client-api` → 网关和 dsh 容器都重启。自检（集群内，带 key 200、不带 401）：从网关 Pod 里 `curl -H "Authorization: Bearer <key>" http://<dsh 名>.<命名空间>.svc.cluster.local/v1/parameters`。
