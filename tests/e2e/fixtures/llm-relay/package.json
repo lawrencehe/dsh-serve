@@ -1,0 +1,26 @@
+{
+  "name": "@dsh-serve/e2e-llm-relay",
+  "version": "0.0.0",
+  "description": "题目用：在 llm/stream 里再发一次模型请求",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

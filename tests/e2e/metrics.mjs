@@ -12,7 +12,7 @@ import { createEnv, sleep, until } from './harness.mjs'
 
 const API_KEY = 'LEAKCHECK-api-' + 'a1b2c3d4e5f6a7b8c9d0', PROXY_KEY = 'LEAKCHECK-proxy-' + '0123456789abcdef0123456789abcdef'
 const env = await createEnv({
-  name: 'metrics', plugins: ['client-api', 'proxy-auth', '../tests/e2e/fixtures/turn-user', 'metrics'], env: { DSH_SERVE_CLIENT_API_KEY: API_KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY },
+  name: 'metrics', plugins: ['client-api', 'proxy-auth', '../tests/e2e/fixtures/turn-user', '../tests/e2e/fixtures/llm-relay', 'metrics'], env: { DSH_SERVE_CLIENT_API_KEY: API_KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY },
   patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + e.workspace + "', agentPreset: minimal}\n"
     + "- id: dsh-serve-metrics\n  config: {dir: '" + join(e.work, 'logs') + "', route: /ops-monitor, flushMs: 200, procIntervalMs: 500, retentionDays: 0, longInputTokens: 1000}\n",
 })
@@ -102,6 +102,20 @@ try {
   const sum2 = (await api('/api/summary')).json
   check('汇总分得清：全部请求、其中不在会话日志里的，并记到人头上', sum2?.requests?.n === env.model.state.requests && sum2.requests.outside === 3 && sum2.outside?.length === 1 && sum2.outside[0].calls === 3 && sum2.outside[0].failedCalls === 1 && sum2.callers.find((c) => c.user === 'alice')?.extraCalls === 1 && sum2.callers.find((c) => c.user === 'alice')?.total === 1230, brief(sum2?.requests) + ' ' + brief(sum2?.outside?.map((p) => [p.purpose, p.calls, p.failedCalls])))
   check('欠费的起标题请求也归进欠费这一类', sum2?.errors?.find((e) => e.errClass === 'arrears')?.calls >= 2, brief(sum2?.errors?.map((e) => [e.errClass, e.calls, e.turns])))
+
+  section('6c 插件在处理模型请求时自己又发了一次：不重复算，也不漏算')
+  await ask('dave', '第1问：转述 报用量')
+  const dturn = await wait('turn', (r) => r.user === 'dave', '转述那一轮的流水')
+  await ask('erin', '第1问：先问')
+  const eturn = await wait('turn', (r) => r.user === 'erin', '先问再答那一轮的流水')
+  const real = () => rows('llm').filter((r) => !r.relay)
+  const nestOk = await until(() => real().length === env.model.state.requests, 15000, '嵌套请求的流水').then(() => true, () => false)
+  const dl = rows('llm').filter((r) => r.sid === dturn?.sid && !r.purpose), el = rows('llm').filter((r) => r.sid === eturn?.sid && !r.purpose)
+  check('外层只是把内层的结果转交出去：两行里外层标了转交，内层沿用外层的会话号，用量相同', dl.length === 2 && dl.filter((r) => r.relay && !r.nested).length === 1 && dl.filter((r) => r.nested && r.sidFromOuter && !r.relay && r.user === 'dave').length === 1 && dl.every((r) => r.total === 1230), brief(dl.map((r) => [r.relay, r.nested, r.sidFromOuter, r.total, r.user])))
+  check('先问一次再放行原请求：两次都是真请求，都不标转交，内层记到同一个人头上', el.length === 2 && el.every((r) => !r.relay && r.user === 'erin') && el.filter((r) => r.nested).length === 1, brief(el.map((r) => [r.relay, r.nested, r.sidFromOuter, r.total, r.user])))
+  check('去掉转交的那一行，流水行数和假模型收到的请求数一致', nestOk, real().length + ' / ' + env.model.state.requests + '（另有转交 ' + (rows('llm').length - real().length) + ' 行）')
+  const sum3 = (await api('/api/summary')).json, dave = sum3?.callers?.find((c) => c.user === 'dave'), erin = sum3?.callers?.find((c) => c.user === 'erin')
+  check('汇总里全部请求数等于假模型收到的；转述的那次只算会话里的一次，先问的那次另算一次会话之外', sum3?.requests?.n === env.model.state.requests && sum3.requests.relayed === 1 && dave?.calls === 1 && dave?.total === 1230 && dave?.extraCalls === 1 && erin?.calls === 1 && erin?.extraCalls === 2, brief({ n: sum3?.requests?.n, relayed: sum3?.requests?.relayed, dave: [dave?.calls, dave?.total, dave?.extraCalls], erin: [erin?.calls, erin?.extraCalls] }))
 
   section('7 工作台里的提问：记到登录账号')
   const made = await env.rpc('session/create', login, { request: {} })

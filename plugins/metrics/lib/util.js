@@ -221,10 +221,11 @@ export function summarize(rows, { from, to, bucketMs = 300_000, longInputTokens 
       Object.assign(x, { cpu: av('cpu'), cpuMax: mx('cpu'), eldP99: mx('eldP99'), rss: mx('rss'), heap: mx('heap'), memPct: mx('memPct'), running: mx('running'), sessions: mx('sessions') }) }
     return x }
   // 全部模型请求，和其中不在会话日志里的
-  const llms = (rows.llm ?? []).filter(within), bySid = new Map()
+  // relay：外层只是转交了内层请求的用量，自己没有发请求，不算一次
+  const llmAll = (rows.llm ?? []).filter(within), llms = llmAll.filter((r) => !r.relay), bySid = new Map()
   for (const r of calls) { if (!bySid.has(r.sid)) bySid.set(r.sid, []); bySid.get(r.sid).push({ t: r.t, ok: !!r.ok, total: r.total ?? null, used: false }) }
   const pairs = (r, c) => !c.used && c.ok === !!r.ok && Math.abs(c.t - r.t) <= 2000 && (c.total === null || (r.total ?? null) === null || c.total === r.total)
-  const requests = { n: llms.length, failed: 0, ...tok(), outside: 0, outsideFailed: 0, outsideTokens: tok() }, purposes = new Map()
+  const requests = { n: llms.length, relayed: llmAll.length - llms.length, failed: 0, ...tok(), outside: 0, outsideFailed: 0, outsideTokens: tok() }, purposes = new Map()
   for (const r of llms) {
     if (!r.ok) requests.failed += 1
     addTok(requests, r)

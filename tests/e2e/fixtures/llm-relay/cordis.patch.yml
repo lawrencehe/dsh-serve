@@ -1,0 +1,3 @@
+- insert:
+    - id: e2e-llm-relay
+      name: '@dsh-serve/e2e-llm-relay'

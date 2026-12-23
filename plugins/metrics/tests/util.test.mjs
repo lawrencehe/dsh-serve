@@ -174,4 +174,18 @@ test('汇总：全部模型请求里，和会话日志对得上的不重复算�
   assert.deepEqual(s.errors.find((e) => e.errClass === 'arrears').calls, 1)
 })
 
+test('汇总：外层只是转交了内层请求的用量（relay），不算一次请求；内层沿用外层的会话号，和会话日志配对', () => {
+  const meta = { sid: 's1', user: 'alice', cwd: '/w/users/alice', account: null }
+  const rows = { call: [], tool: [], turn: [], event: [], proc: [], llm: [] }
+  for (const [k, r] of run(turnEvents())) if (rows[k]) rows[k].push({ ...r, ...meta, entry: r.entry ?? 'workbench' })
+  const base = { sid: 's1', user: 'alice', cwd: '/w/users/alice', provider: 'p', model: 'm', purpose: null, ms: 100 }
+  for (const c of rows.call) {
+    rows.llm.push({ ...base, t: c.t - 20, ok: c.ok, in: c.in, cache: c.cache, out: c.out, total: c.total, errClass: c.errClass, nested: true, sidFromOuter: true })
+    rows.llm.push({ ...base, t: c.t - 3, ok: c.ok, in: c.in, cache: c.cache, out: c.out, total: c.total, errClass: c.errClass, relay: true })
+  }
+  const s = summarize(rows, { from: T0 - 1000, to: T0 + 60_000 })
+  assert.deepEqual([s.requests.n, s.requests.relayed, s.requests.outside, s.requests.total], [rows.call.length, rows.call.length, 0, 3100])
+  assert.equal(s.callers.find((c) => c.user === 'alice').extraCalls ?? 0, 0)
+})
+
 test('口令打码', () => { assert.ok(!redact('Authorization: Bearer abcdefghijklmnop').includes('abcdefghijklmnop')) })

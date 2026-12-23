@@ -16,6 +16,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { SessionTracker, dayOf, llmRow, summarize, userFromCwd } from './util.js'
 
@@ -151,21 +152,34 @@ export function apply(ctx, config = {}) {
   }))
 
   // ---------- 每一次模型请求：包住 llm/stream，原样转交，只在旁边看 ----------
-  async function* observe(source, info) {
-    let first = null, usage, finish, error
+  // 插件可以在处理 llm/stream 时自己再发一次请求（先分类再回答，或者干脆拿内层的结果当回答）。
+  // 用 AsyncLocalStorage 认出「在另一次请求里面发起的」：内层没带会话号就沿用外层的；
+  // 外层如果只是把内层的用量帧转交出去（自己没有再发请求），标成 relay，汇总时不算一次请求。
+  const nesting = new AsyncLocalStorage()
+  const sameUsage = (a, b) => !!a && !!b && a.total !== null && a.total > 0 && a.in === b.in && a.cache === b.cache && a.out === b.out && a.total === b.total
+  async function* observe(source, info, scope) {
+    const it = source[Symbol.asyncIterator]?.() ?? source[Symbol.iterator]()
+    let first = null, usage, usageChunk, finish, error, ended = false
     try {
-      for await (const chunk of source) {
+      for (;;) {
+        let step
+        try { step = await nesting.run(scope, () => it.next()) } catch (e) { ended = true; throw e }
+        if (step.done) { ended = true; return step.value }
+        const chunk = step.value
         try {
           const type = chunk?.type
-          if (type === 'usage') usage = chunk.usage
+          if (type === 'usage') { usage = chunk.usage; usageChunk = chunk }
           else if (type === 'finish') finish = chunk.reason
           else if (first === null) first = Date.now()
         } catch (e) { warn('llm chunk', e) }
         yield chunk
       }
     } catch (e) { error = e; throw e } finally {
+      if (!ended) { try { await nesting.run(scope, () => it.return?.()) } catch (e) { warn('llm return', e) } }
       try {
         const row = llmRow(info, { now: Date.now(), first, usage, finish, error })
+        if (scope.parent) { row.nested = true; if (info.sidFromOuter) row.sidFromOuter = true; scope.parent.inner.push({ chunk: usageChunk, usage, row }) }
+        if (scope.inner.some((k) => (usageChunk && (k.chunk === usageChunk || k.usage === usage)) || sameUsage(k.row, row))) row.relay = true
         const entry = row.sid ? live.get(row.sid) : undefined
         let meta = entry?.meta
         if (!meta && row.sid) { const s = ctx.get('sessions')?.get(row.sid); if (s) meta = metaOf(s) }
@@ -174,11 +188,15 @@ export function apply(ctx, config = {}) {
     }
   }
   ctx.on('llm/stream', (options, next) => {
-    const source = next()
-    if (disposed) return source
-    let info
-    try { info = { t0: Date.now(), provider: options?.provider, model: options?.model, purpose: options?.purpose, sid: options?.sessionId ? String(options.sessionId) : null } } catch (e) { warn('llm options', e); return source }
-    return observe(source, info)
+    if (disposed) return next()
+    let info, scope
+    try {
+      const parent = nesting.getStore() ?? null
+      const own = options?.sessionId ? String(options.sessionId) : null
+      info = { t0: Date.now(), provider: options?.provider, model: options?.model, purpose: options?.purpose, sid: own ?? parent?.sid ?? null, sidFromOuter: !own && !!parent?.sid }
+      scope = { sid: info.sid, parent, inner: [] }
+    } catch (e) { warn('llm options', e); return next() }
+    return observe(nesting.run(scope, () => next()), info, scope)
   }, { global: true })
 
   // ---------- 进程采样 ----------

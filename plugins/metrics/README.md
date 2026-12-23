@@ -27,7 +27,7 @@
 
 | 类别 | 一行是什么 | 主要字段 |
 | --- | --- | --- |
-| `llm` | **每一次模型请求**，不管是谁发的：agent 循环、起标题、压缩、业务插件自己发的（分类、改写等） | `provider`、`model`、`purpose`（发起方标的用途，agent 循环不标）、`sid`（发起方带了会话号才有）、`ok`、`stop`、用量、`firstMs`、`ms`；失败时 `errClass`、`err`、`status`。这类行**没有 `seq`**：它不对应会话事件 |
+| `llm` | **每一次模型请求**，不管是谁发的：agent 循环、起标题、压缩、业务插件自己发的（分类、改写等） | `provider`、`model`、`purpose`（发起方标的用途，agent 循环不标）、`sid`（发起方带了会话号才有）、`ok`、`stop`、用量、`firstMs`、`ms`；失败时 `errClass`、`err`、`status`；`nested`（在另一次请求的处理过程中发起的）、`sidFromOuter`（自己没带会话号，沿用了外层的）、`relay`（这一行只是把内层请求的结果转交出去，自己没有发请求）。这类行**没有 `seq`**：它不对应会话事件 |
 | `call` | 会话日志里的一次模型调用（agent 循环发的），失败和被重试的也各一行 | `turn`、`step`、`ok`、`attempt`（第几次尝试）、`provider`、`model`、`responseId`、`stop`、用量（见下）、`firstMs`（首字）、`ms`（整次）、`entry`、`account`；失败时 `errClass`、`err`、`status`、`code`、`requestId` |
 | `tool` | 一次工具调用 | `name`、`callId`、`callSeq`（调用事件的序号，`seq` 是返回事件的）、`ms`、`isError`、`err`、`argBytes`、`resBytes`；到这一轮结束还没返回的带 `lost: true` |
 | `turn` | 一轮回答 | `turn`、`seq0`（开始事件）、`qSeq`（提问事件）、`entry`、`account`、`ms`、`steps`、`calls`、`failedCalls`、`tools`、`toolErrors`、用量合计、`maxIn`（单次调用的最大输入）、`reason`（`completed` / `error` / `aborted` / `max-tokens`）、`errClass`、`err` |
@@ -48,6 +48,8 @@
 供应商没返回的字段记 `null`，不记 0。
 
 **`llm` 和 `call` 的关系**：agent 循环发的请求两边都有（`llm` 是请求那一层看到的，`call` 是会话日志里记下的，带序号，能回到正文）。汇总时两边一一配对——同一会话、结束时间相差 2 秒内、成败相同、总量相同、`llm` 行没标用途——配不上的 `llm` 行算「会话日志之外的请求」，另列，不和会话里的混在一起。全部模型请求的总数和 token 以 `llm` 为准。
+
+**嵌套的请求**：插件可以在处理 `llm/stream` 时自己再发一次请求（先分类再回答），甚至不放行原请求、直接把内层的结果当回答交出去。后一种情况下外层和内层都会被这里看到，但供应商只收到一次。插件把内层那行标 `nested`，外层那行标 `relay`（判断依据：外层交出的用量帧就是内层的那一帧，或者四个用量数完全相同）；汇总不把 `relay` 行算作一次请求（`requests.relayed` 是这类行数）。内层没带会话号时沿用外层的，所以能记到人头上。
 
 **报错分类**（`errClass`）：`arrears` 欠费、`rate_limit` 限流、`context` 上下文超长、`auth` 鉴权、`blocked` 被拦截、`timeout` 超时、`network` 网络、`server` 服务端、`incomplete` 调用中断、`other`。按报错原文和状态码判断，规则在 `lib/util.js` 的 `classifyError`。
 
@@ -104,6 +106,7 @@
 
 - **会话日志之外的请求只在装了本插件之后才有记录**：起标题、压缩、业务插件自己发的模型请求不进会话日志，补漏补不回来；装插件之前的这部分用量无从得知。
 - `llm` 行归到人靠发起方带的会话号；业务插件发请求时没带会话号的，这一行没有用户（汇总里「没带会话号」一列）。
+- `relay` 的第二个判断依据（四个用量数完全相同）有误判的可能：内外两次都是真请求、用量又恰好一模一样时，外层会被少算一次。
 - `llm` 行按请求那一层记：dsh 内部重试时是每次尝试一行还是整个请求一行，取决于重试逻辑在这一层的里面还是外面，**没有核实**。
 - 多实例：每个实例写自己的目录、页面只显示当前实例。
 - 正文只取得到内存里的会话（见上）。
