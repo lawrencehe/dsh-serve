@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+/**
+ * metrics 的目标域题目：监控流水有没有把该记的记对——每次模型调用、工具调用、每轮回答各一行，token 分开记，
+ * 报错归类，记到用户；流水里没有正文和密钥，但拿着（会话号, 序号）能回到会话日志里的那个事件；漏掉的能从会话日志补回来；
+ * 查询接口和页面要登录。
+ *   DSH_BIN=<目标版本的 dsh> node tests/e2e/metrics.mjs [--keep]
+ */
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { createEnv, sleep, until } from './harness.mjs'
+
+const API_KEY = 'LEAKCHECK-api-' + 'a1b2c3d4e5f6a7b8c9d0', PROXY_KEY = 'LEAKCHECK-proxy-' + '0123456789abcdef0123456789abcdef'
+const env = await createEnv({
+  name: 'metrics', plugins: ['client-api', 'proxy-auth', '../tests/e2e/fixtures/turn-user', 'metrics'], env: { DSH_SERVE_CLIENT_API_KEY: API_KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY },
+  patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + e.workspace + "', agentPreset: minimal}\n"
+    + "- id: dsh-serve-metrics\n  config: {dir: '" + join(e.work, 'logs') + "', route: /ops-monitor, flushMs: 200, procIntervalMs: 500, retentionDays: 0, longInputTokens: 1000}\n",
+})
+const { check, section } = env
+const dir = join(env.work, 'logs')
+const raw = () => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => readFileSync(join(dir, f), 'utf8')).join('') : '')
+const rows = (kind) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('metrics-' + kind + '-')).flatMap((f) => readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))) : [])
+const wait = (kind, f, label, ms = 15000) => until(() => rows(kind).filter(f).at(-1), ms, label).catch(() => undefined)
+const auth = { authorization: 'Bearer ' + API_KEY }
+const login = { 'x-dsh-serve-proxy-auth': PROXY_KEY, 'x-dsh-serve-user': encodeURIComponent('运维甲') }
+const ready = () => fetch(env.base + '/v1/parameters', { headers: auth }).then((r) => r.ok, () => false)
+async function ask(user, query, id = '') {
+  const r = await fetch(env.base + '/v1/chat-messages', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ query, user, conversation_id: id, inputs: {}, response_mode: 'blocking' }) })
+  const body = await r.json().catch(() => ({}))
+  return { status: r.status, answer: body.answer ?? '', id: body.conversation_id ?? id, body }
+}
+const api = async (path, headers = login) => { const r = await fetch(env.base + '/ops-monitor' + path, { headers }); const text = await r.text(); let json; try { json = JSON.parse(text) } catch { json = undefined } return { status: r.status, text, json } }
+const brief = (o) => JSON.stringify(o ?? {}).slice(0, 260)
+
+let failed
+try {
+  await env.start({}, { ready })
+
+  section('1 一次模型调用一行，token 分开记，记到用户')
+  const a1 = await ask('alice', '第1问：报用量 SECRET-QUESTION-TEXT')
+  const call1 = await wait('call', (r) => r.user === 'alice' && r.ok, '模型调用流水')
+  check('提问成功，流水里出现这次模型调用', a1.status === 200 && !!call1, a1.status + ' ' + brief(call1))
+  check('直接输入、缓存命中、输出、总量分开记，和假模型给的一致（200 / 1000 / 30 / 1230），核对差为 0', call1?.in === 200 && call1?.cache === 1000 && call1?.out === 30 && call1?.total === 1230 && call1?.diff === 0, brief({ in: call1?.in, cache: call1?.cache, out: call1?.out, total: call1?.total, diff: call1?.diff }))
+  check('记下模型、耗时、首字耗时、结束原因', call1?.provider === 'mock' && call1?.model === 'mock' && typeof call1?.ms === 'number' && typeof call1?.firstMs === 'number' && !!call1?.stop, brief({ provider: call1?.provider, ms: call1?.ms, firstMs: call1?.firstMs, stop: call1?.stop }))
+  const turn1 = await wait('turn', (r) => r.sid === call1?.sid, '回答流水')
+  check('这一轮回答一行：用户、入口是接口、正常结束、token 合计分开', turn1?.user === 'alice' && turn1?.entry === 'api' && turn1?.reason === 'completed' && turn1?.calls === 1 && turn1?.cache === 1000 && turn1?.total === 1230 && turn1?.ms >= 0, brief(turn1))
+  check('每行都带时间、实例名、会话号、事件序号、工作区', [call1, turn1].every((r) => r && r.ts && r.pod && r.sid && Number.isInteger(r.seq) && String(r.cwd).endsWith('/users/alice')))
+
+  section('2 不抄正文，但能回到会话日志')
+  check('流水里没有提问和回答的正文', !raw().includes('SECRET-QUESTION-TEXT') && !raw().includes('个提问'))
+  const ev = await api('/api/event?sid=' + encodeURIComponent(call1.sid) + '&seq=' + call1.seq)
+  check('拿（会话号, 序号）取到会话日志里的那个事件：是这次模型返回，用量和流水一致', ev.status === 200 && ev.json?.event?.type === 'assistant/message' && ev.json.event.seq === call1.seq && ev.json.event.data?.usage?.cacheReadTokens === 1000, ev.status + ' ' + String(ev.text).slice(0, 160))
+  const q = await api('/api/event?sid=' + encodeURIComponent(turn1.sid) + '&seq=' + turn1.qSeq)
+  check('回答行里记着提问的序号，取回来就是那条提问的正文', q.status === 200 && JSON.stringify(q.json?.event ?? {}).includes('SECRET-QUESTION-TEXT'), 'qSeq=' + turn1?.qSeq + ' ' + q.status)
+  check('流水的时间用的是会话事件自带的时间', ev.json?.event?.time === call1.t, ev.json?.event?.time + ' / ' + call1?.t)
+
+  section('3 工具调用')
+  const a2 = await ask('bob', '第1问：查身份')
+  const tool = await wait('tool', (r) => r.user === 'bob', '工具流水')
+  check('一次工具调用一行：工具名、耗时、没出错、指回调用和返回两个事件', a2.status === 200 && tool?.name === 'whoami' && tool?.ms >= 400 && tool?.isError === false && Number.isInteger(tool?.callSeq) && tool?.seq > tool?.callSeq, brief(tool))
+  const turn2 = await wait('turn', (r) => r.user === 'bob', '带工具的回答流水')
+  check('这一轮：两次模型调用、一次工具', turn2?.calls === 2 && turn2?.tools === 1 && turn2?.steps === 2 && rows('call').filter((r) => r.sid === turn2?.sid).length === 2, brief(turn2))
+
+  section('4 模型报错：归类，记原文开头')
+  const before = rows('call').length
+  const a3 = await ask('carol', '第1问：欠费')
+  const bad = await wait('call', (r) => r.user === 'carol' && r.ok === false, '失败的模型调用流水')
+  check('供应商返回欠费：失败的调用也记一行，分类是欠费，带状态码和原文开头', bad?.errClass === 'arrears' && bad?.status === 400 && /good standing/.test(bad?.err ?? ''), a3.status + ' ' + brief(bad))
+  const turn3 = await wait('turn', (r) => r.user === 'carol', '失败的回答流水')
+  check('这一轮回答记为报错，分类是欠费', turn3?.reason === 'error' && turn3?.errClass === 'arrears' && turn3?.calls === 0 && turn3?.failedCalls >= 1, brief(turn3))
+  // 假模型收到的请求有两种：回答用的，和 dsh 给新会话起标题用的（提问原文也在里面，所以同样被判欠费）。两种都要有记录
+  const title3 = await wait('event', (r) => r.user === 'carol' && r.type === 'title/llm-request', '起标题的调用记录')
+  const failedCalls = rows('call').length - before, titles = rows('event').filter((r) => r.user === 'carol' && r.type === 'title/llm-request').length
+  check('假模型收到的每个请求都有记录（不漏不多）：回答用的各一行失败调用，起标题用的记一条事件', !!title3 && failedCalls >= 1 && failedCalls + titles === env.model.state.arrears, failedCalls + ' + ' + titles + ' / ' + env.model.state.arrears)
+
+  section('5 进程采样和插件自己的记录')
+  const proc = await wait('proc', (r) => typeof r.cpu === 'number', '进程采样')
+  check('定时记下 CPU、事件循环延迟、内存、会话数', !!proc && typeof proc.eldP99 === 'number' && proc.rss > 0 && typeof proc.heap === 'number' && 'sessions' in proc && 'running' in proc, brief(proc))
+  check('记下了自己的启动和会话创建', rows('event').some((r) => r.type === 'metrics/start') && rows('event').some((r) => r.type === 'session/created'))
+
+  section('6 查询接口和页面')
+  const anon = await api('/api/summary', {}), forged = await api('/api/summary', { 'x-dsh-serve-proxy-auth': 'wrong-' + PROXY_KEY.slice(6), 'x-dsh-serve-user': 'mallory' })
+  check('没登录、信任头不对都看不到', anon.status !== 200 && forged.status !== 200 && (await api('/', {})).status !== 200, anon.status + ' ' + forged.status)
+  const page = await api('/')
+  check('登录后能打开页面', page.status === 200 && page.text.includes('DSH 监控'))
+  const sum = (await api('/api/summary')).json
+  const alice = sum?.callers?.find((c) => c.user === 'alice')
+  check('汇总里按人分开列 token', alice?.in === 200 && alice?.cache === 1000 && alice?.out === 30 && alice?.total === 1230 && alice?.turns === 1 && alice?.entry === 'api', brief(alice))
+  check('单次输入超过阈值的会话被标成长会话', alice?.long?.includes(call1.sid) && !(sum.callers.find((c) => c.user === 'bob')?.long?.length), brief(alice?.long))
+  check('汇总里有欠费这一类报错，失败列表里有那一轮', sum?.errors?.some((e) => e.errClass === 'arrears' && e.calls >= 1 && e.turns === 1) && sum.failures.some((f) => f.kind === 'turn' && f.user === 'carol'), brief(sum?.errors))
+  check('汇总里有工具和模型的耗时、时间序列', sum?.tools?.some((t) => t.name === 'whoami' && t.msP50 >= 400) && sum.models?.[0]?.msP50 >= 0 && sum.series.length >= 1 && sum.total.calls === 3, brief(sum?.total))
+  const byS = (await api('/api/rows?kind=call&sid=' + encodeURIComponent(turn2.sid))).json
+  check('能按会话查流水', byS?.count === 2 && byS.rows.every((r) => r.sid === turn2.sid), brief({ count: byS?.count }))
+  check('参数不对 400，别的路径 404，写请求 405', (await api('/api/rows?kind=nope')).status === 400 && (await api('/nope')).status === 404 && (await fetch(env.base + '/ops-monitor/api/summary', { method: 'POST', headers: login })).status === 405)
+
+  section('7 工作台里的提问：记到登录账号')
+  const made = await env.rpc('session/create', login, { request: {} })
+  const wsid = /"sessionId":"([^"]+)"/.exec(made.text)?.[1]
+  const sent = wsid ? await env.rpc('session/prompt', login, { request: { requestId: randomUUID(), sessionId: wsid, mode: 'queue', content: [{ type: 'text', text: '第1问：报用量' }] } }) : { status: 0, text: '' }
+  const wturn = await wait('turn', (r) => r.sid === wsid, '工作台那一轮的流水')
+  check('经登录代理在工作台提问：入口记工作台，账号是登录代理报的那个人', made.status === 200 && sent.status === 200 && wturn?.entry === 'workbench' && wturn?.account === '运维甲' && wturn?.reason === 'completed', made.status + ' ' + sent.status + ' ' + brief(wturn))
+  check('这一轮的模型调用行也带着账号，token 照样分开', rows('call').some((r) => r.sid === wsid && r.account === '运维甲' && r.entry === 'workbench' && r.cache === 1000 && r.in === 200), brief(rows('call').filter((r) => r.sid === wsid)[0]))
+  check('接口进来的那几轮不带工作台账号', rows('turn').filter((r) => r.entry === 'api').every((r) => r.account === null))
+
+  section('7b 流水里没有密钥')
+  check('接口 key 和代理 key 的值都不在流水文件里', !raw().includes(API_KEY) && !raw().includes(PROXY_KEY) && !raw().includes('LEAKCHECK'))
+
+  section('8 漏掉的从会话日志补回来')
+  const a4 = await ask('alice', '第2问：报用量', a1.id)
+  await until(() => rows('call').filter((r) => r.sid === call1.sid).length === 2, 10000, '第二轮的流水')
+  const expected = rows('call').filter((r) => r.sid === call1.sid).map((r) => r.seq).sort((x, y) => x - y)
+  await env.stop()
+  check('正常停止时把还没写盘的写完，并留下停止记录', rows('event').some((r) => r.type === 'metrics/stop') && existsSync(join(dir, 'metrics-cursor.json')))
+  // 模拟「流水丢了」：删掉调用、工具、回答的流水和处理进度
+  for (const f of readdirSync(dir)) if (/^metrics-(call|tool|turn)-/.test(f)) rmSync(join(dir, f))
+  writeFileSync(join(dir, 'metrics-cursor.json'), '{}')
+  await env.start({}, { ready })
+  const a5 = await ask('alice', '第3问：报用量', a1.id)
+  await until(() => rows('call').filter((r) => r.sid === call1.sid).length >= 3, 15000, '补回来的流水').catch(() => {})
+  const after = rows('call').filter((r) => r.sid === call1.sid)
+  check('续聊这个会话时，之前两轮的调用从会话日志补了回来，序号和原来的一样，并标了补记', a4.status === 200 && a5.status === 200 && expected.length === 2 && expected.every((s) => after.some((r) => r.seq === s && r.backfill === true && r.cache === 1000)), brief({ expected, got: after.map((r) => [r.seq, !!r.backfill]) }))
+  check('新的一轮照常实时记，不标补记；每个序号只有一行', after.filter((r) => !r.backfill).length === 1 && new Set(after.map((r) => r.seq)).size === after.length && after.length === 3, brief(after.map((r) => [r.seq, !!r.backfill])))
+  check('补回来的回答行也在，补漏本身留了记录', rows('turn').filter((r) => r.sid === call1.sid && r.backfill).length === 2 && rows('event').some((r) => r.type === 'metrics/backfill' && r.sid === call1.sid && r.rows >= 4), brief(rows('event').filter((r) => r.type === 'metrics/backfill')))
+  await sleep(300)
+  await env.stop()
+  failed = await env.finish()
+} catch (error) { failed = await env.finish(error) }
+process.exit(failed ? 1 : 0)

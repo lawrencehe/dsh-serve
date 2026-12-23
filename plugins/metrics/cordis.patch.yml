@@ -1,0 +1,9 @@
+# @dsh-serve/dsh-plugin-metrics 的组合包补丁：装进 web profile 后叠加。说明见本目录 README.md
+- insert:
+    - id: dsh-serve-metrics
+      name: '@dsh-serve/dsh-plugin-metrics'
+      config:
+        dir: /data/dsh/logs
+        route: /ops-monitor
+        retentionDays: 0
+        procIntervalMs: 10000

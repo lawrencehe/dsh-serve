@@ -22,6 +22,8 @@ const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () =
  *   含「看上下文」   报出第一条提问里请求上下文的字段名
  *   含「看附件」     报出最后一条提问里图片块的个数
  *   含「查身份」     先调用工具 whoami（fixtures/turn-user），再原样报出工具结果
+ *   含「报用量」     结尾带一帧用量：输入 1200（其中缓存命中 1000）、输出 30、合计 1230
+ *   含「欠费」       不答，直接返回 400 和欠费报错（供应商账号欠费时的样子）
  */
 export async function startModel() {
   const state = { slowStarted: 0, requests: 0 }
@@ -35,6 +37,11 @@ export async function startModel() {
       const asks = users.flatMap((m) => text(m).match(/第\d+问/g) ?? [])
       const lastMsg = users.findLast((m) => /第\d+问/.test(text(m))) ?? {}
       const last = text(lastMsg)
+      if (last.includes('欠费')) {
+        state.arrears = (state.arrears ?? 0) + 1
+        res.writeHead(400, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ error: { message: 'Access denied, please make sure your account is in good standing.', type: 'Arrearage', code: 'Arrearage' } }))
+      }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       const frame = (delta, finish = null) => res.write('data: ' + JSON.stringify({ id: 'm', object: 'chat.completion.chunk', created: 1, model: 'mock', choices: [{ index: 0, delta, finish_reason: finish }] }) + '\n\n')
       if (last.includes('查身份')) {
@@ -52,6 +59,7 @@ export async function startModel() {
       if (last.includes('看上下文')) frame({ content: '上下文字段[' + [...text(users[0] ?? {}).matchAll(/^([a-z_]+): /gm)].map((m) => m[1]).join(',') + ']' })
       if (last.includes('看附件')) { const parts = Array.isArray(lastMsg.content) ? lastMsg.content : []; frame({ content: '图片' + parts.filter((p) => p.type === 'image_url').length + '个' }) }
       frame({}, 'stop')
+      if (last.includes('报用量')) res.write('data: ' + JSON.stringify({ id: 'm', object: 'chat.completion.chunk', created: 1, model: 'mock', choices: [], usage: { prompt_tokens: 1200, completion_tokens: 30, total_tokens: 1230, prompt_tokens_details: { cached_tokens: 1000 } } }) + '\n\n')
       res.end('data: [DONE]\n\n')
     })
   })

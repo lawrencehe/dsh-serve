@@ -14,6 +14,7 @@
 | `plugins/component-debug` | 联调工具：在 dsh 网页端显示组件事件 |
 | `plugins/proxy-auth` | 让 dsh 信任前置的账号密码登录代理 |
 | `plugins/ops-log` | 运维日志落盘 |
+| `plugins/metrics` | 监控流水：每次模型调用、工具调用、每轮回答、进程采样，附查询接口和页面 |
 | `router/` | 用户路由组件：独立服务（不是插件），多个 dsh 实例时按 `X-User-Id` 把请求转给该用户所在的实例 |
 | `deploy/` | 镜像、K8S 清单模板、NAS、登录代理、插件版本脚本；`deploy/router/` 是路由组件的镜像、清单和管理脚本 |
 | `tests/` | 服务化插件和路由组件的目标域题目（真实 dsh + 假模型，进 CI） |

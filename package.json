@@ -16,7 +16,8 @@
       "client-api",
       "component-debug",
       "proxy-auth",
-      "ops-log"
+      "ops-log",
+      "metrics"
     ]
   },
   "scripts": {

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DSH 监控</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--text:#1d2330;--dim:#6b7380;--red:#c62828;--orange:#d9730d;--green:#2e7d32;--blue:#2563eb}
+*{box-sizing:border-box}body{margin:0;font:13px/1.5 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;gap:12px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2;flex-wrap:wrap}
+h1{font-size:15px;margin:0 8px 0 0}h2{font-size:13px;margin:18px 0 8px}
+button,select,input{font:inherit;padding:4px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:inherit}
+button.on{background:var(--blue);border-color:var(--blue);color:#fff}
+main{padding:12px 16px 40px;max-width:1500px;margin:0 auto}
+.banner{background:#fdecea;color:var(--red);border:1px solid #f5c6c2;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-weight:600}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px}.card b{display:block;font-size:18px}.card span{color:var(--dim);font-size:12px}.card.bad b{color:var(--red)}
+table{border-collapse:collapse;width:100%;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+td.wrap{white-space:normal;word-break:break-all;max-width:520px}tr:last-child td{border-bottom:0}th{background:#fafbfc;color:var(--dim);font-weight:600}
+.tag{display:inline-block;padding:0 6px;border-radius:10px;font-size:12px;background:#eef1f5}.tag.api{background:#e6f4ea;color:var(--green)}.tag.workbench{background:#e8effd;color:var(--blue)}.tag.bad{background:#fdecea;color:var(--red)}.tag.warn{background:#fff3e0;color:var(--orange)}
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:8px}.chart{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px}.chart h3{margin:0 0 4px;font-size:12px;color:var(--dim);font-weight:600}
+svg{width:100%;height:110px;display:block}.dim{color:var(--dim)}a{color:var(--blue);cursor:pointer;text-decoration:none}
+pre{background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;overflow:auto;max-height:420px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+.hide{display:none}.scroll{overflow-x:auto}
+</style></head><body>
+<header><h1>DSH 监控</h1>
+<span id="tabs"><button data-tab="perf" class="on">性能</button> <button data-tab="func">功能</button> <button data-tab="sess">按会话查</button></span>
+<select id="range"><option value="900000">15 分钟</option><option value="3600000" selected>1 小时</option><option value="21600000">6 小时</option><option value="86400000">24 小时</option><option value="604800000">7 天</option><option value="2592000000">30 天</option></select>
+<button id="reload">刷新</button><label><input type="checkbox" id="auto" checked> 每分钟自动刷新</label><span class="dim" id="status"></span></header>
+<main>
+<div id="banner"></div>
+<section id="perf"><div class="cards" id="cards"></div>
+<h2>谁在用（按总量排序；token 分开列：总量 / 直接输入 / 缓存命中 / 输出）</h2><div class="scroll"><table id="callers"></table></div>
+<h2>曲线</h2><div class="charts" id="charts"></div>
+<h2>模型</h2><div class="scroll"><table id="models"></table></div>
+<h2>工具</h2><div class="scroll"><table id="tools"></table></div></section>
+<section id="func" class="hide"><h2>报错分类</h2><div class="scroll"><table id="errors"></table></div>
+<h2>失败的回答和模型调用（最近 200 条）</h2><div class="scroll"><table id="failures"></table></div>
+<h2>工具报错</h2><div class="scroll"><table id="toolerrs"></table></div></section>
+<section id="sess" class="hide"><p><input id="sid" size="52" placeholder="会话号"> <button id="find">查</button> <span class="dim">在所选时间范围内查这个会话的每一轮、每次模型调用和工具调用；点序号看正文（只有还在内存里的会话取得到，否则到工作台的运行轨迹里看）</span></p>
+<div class="scroll"><table id="steps"></table></div><pre id="body" class="hide"></pre></section>
+</main>
+<script>
+const $=(id)=>document.getElementById(id),base=location.pathname.replace(/\/+$/,'')
+const esc=(s)=>String(s??'').replace(/[&<>"]/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))
+const n=(v)=>v==null?'—':Number(v).toLocaleString('en-US'),ms=(v)=>v==null?'—':v>=10000?(v/1000).toFixed(0)+' s':v>=1000?(v/1000).toFixed(1)+' s':Math.round(v)+' ms'
+const tm=(t)=>t?new Date(t+8*3600e3).toISOString().slice(5,19).replace('T',' '):'—'
+const ERR={arrears:'欠费',rate_limit:'限流',context:'上下文超长',auth:'鉴权失败',blocked:'被拦截',timeout:'超时',network:'网络',server:'服务端错误',incomplete:'中断',other:'其他'}
+const table=(el,heads,rows)=>{$(el).innerHTML='<tr>'+heads.map((h)=>'<th'+(h[1]?' class="n"':'')+'>'+h[0]+'</th>').join('')+'</tr>'+(rows.length?rows.map((r)=>'<tr>'+r.map((c,i)=>'<td class="'+(heads[i][1]?'n':'')+(heads[i][2]?' wrap':'')+'">'+c+'</td>').join('')+'</tr>').join(''):'<tr><td colspan="'+heads.length+'" class="dim">这段时间没有数据</td></tr>')}
+const sidLink=(sid)=>'<a data-sid="'+esc(sid)+'">'+esc(String(sid).slice(0,22))+'…</a>'
+function chart(title,series,keys,fmt){const W=340,H=110,P=4,pts=series.filter((s)=>keys.some((k)=>s[k[0]]!=null));const max=Math.max(1e-9,...pts.flatMap((s)=>keys.map((k)=>s[k[0]]??0)));const t0=series[0]?.t??0,t1=series.at(-1)?.t??1
+const x=(t)=>P+(W-2*P)*(t1===t0?0.5:(t-t0)/(t1-t0)),y=(v)=>H-P-(H-2*P-12)*(v/max)
+return '<div class="chart"><h3>'+title+' <span class="dim">最大 '+fmt(max<1e-8?0:max)+' · '+keys.map((k)=>'<span style="color:'+k[2]+'">■</span> '+k[1]).join(' ')+'</span></h3><svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none">'+keys.map((k)=>'<polyline fill="none" stroke="'+k[2]+'" stroke-width="1.5" points="'+pts.filter((s)=>s[k[0]]!=null).map((s)=>x(s.t).toFixed(1)+','+y(s[k[0]]).toFixed(1)).join(' ')+'"/>').join('')+'</svg></div>'}
+let last=null
+async function load(){const span=Number($('range').value),to=Date.now();$('status').textContent='加载中…'
+try{const r=await fetch(base+'/api/summary?from='+(to-span)+'&to='+to);if(!r.ok)throw new Error('HTTP '+r.status);const d=last=await r.json();render(d);$('status').textContent='实例 '+d.pod+' · '+tm(d.now)+'（UTC+8）'}catch(e){$('status').textContent='加载失败：'+e.message}}
+function render(d){const T=d.total,p=d.latestProc||{}
+const bad=d.errors.filter((e)=>e.calls+e.turns>0)
+$('banner').innerHTML=bad.length?'<div class="banner">这段时间有报错：'+bad.map((e)=>(ERR[e.errClass]||e.errClass)+' '+(e.calls+e.turns)+' 次').join('，')+'。详情见「功能」页签。</div>':''
+$('cards').innerHTML=[['回答轮数',n(T.turns)],['失败 / 中止的回答',n(T.failedTurns),T.failedTurns>0],['模型调用',n(T.calls)],['失败的模型调用',n(T.failedCalls),T.failedCalls>0],['token 总量',n(T.total)],['直接输入',n(T.in)],['缓存命中',n(T.cache)],['输出',n(T.out)],['同时回答数',n(p.running)],['内存里的会话',n(p.sessions)],['CPU（核）',p.cpu??'—'],['事件循环延迟 P99',p.eldP99==null?'—':p.eldP99+' ms',p.eldP99>200],['内存占上限',p.memPct==null?(p.rss==null?'—':p.rss+' MB'):p.memPct+'%',p.memPct>85],['口径对不上的调用',n(T.diffCalls),T.diffCalls>0],['起标题的调用（dsh 不记用量）',n(T.titleCalls)]].map((c)=>'<div class="card'+(c[2]?' bad':'')+'"><b>'+c[1]+'</b><span>'+c[0]+'</span></div>').join('')
+table('callers',[['用户'],['入口'],['工作台账号'],['工作区'],['回答',1],['失败',1],['模型调用',1],['总量',1],['直接输入',1],['缓存命中',1],['输出',1],['回答总时长',1],['单次最大输入',1],['长会话']],d.callers.map((c)=>[esc(c.user??'—'),c.entry?'<span class="tag '+c.entry+'">'+(c.entry==='api'?'接口':'工作台')+'</span>':'—',esc(c.account??'—'),esc(c.cwd??'—'),n(c.turns),c.failedTurns?'<span class="tag bad">'+c.failedTurns+'</span>':'0',n(c.calls),n(c.total),n(c.in),n(c.cache),n(c.out),ms(c.ms),n(c.maxIn),c.long.length?c.long.map((s)=>'<span class="tag bad">长</span> '+sidLink(s)).join('<br>'):'']))
+const S=d.series
+$('charts').innerHTML=chart('模型调用（每格）',S,[['calls','成功','#2563eb'],['failedCalls','失败','#c62828']],n)+chart('token（每格）',S,[['total','总量','#1d2330'],['cache','缓存命中','#2e7d32'],['in','直接输入','#2563eb'],['out','输出','#d9730d']],n)+chart('首字耗时',S,[['firstP50','P50','#2563eb'],['firstP90','P90','#d9730d']],ms)+chart('每轮回答耗时',S,[['turnP50','P50','#2563eb'],['turnP90','P90','#d9730d']],ms)+chart('同时回答数 / 内存里的会话',S,[['running','同时回答','#c62828'],['sessions','会话','#6b7380']],n)+chart('CPU（核）',S,[['cpu','平均','#2563eb'],['cpuMax','最大','#d9730d']],(v)=>v.toFixed(2))+chart('事件循环延迟 P99',S,[['eldP99','ms','#c62828']],(v)=>v.toFixed(0)+' ms')+chart('内存（MB）',S,[['rss','RSS','#2563eb'],['heap','堆','#2e7d32']],n)
+table('models',[['供应商'],['模型'],['调用',1],['失败',1],['总量',1],['直接输入',1],['缓存命中',1],['输出',1],['首字 P50',1],['首字 P90',1],['整次 P50',1],['整次 P90',1],['最长',1]],d.models.map((m)=>[esc(m.provider),esc(m.model),n(m.calls),n(m.failedCalls),n(m.total),n(m.in),n(m.cache),n(m.out),ms(m.firstP50),ms(m.firstP90),ms(m.msP50),ms(m.msP90),ms(m.msMax)]))
+table('tools',[['工具'],['调用',1],['出错',1],['P50',1],['P90',1],['最长',1]],d.tools.map((t)=>[esc(t.name),n(t.n),t.errors?'<span class="tag bad">'+t.errors+'</span>':'0',ms(t.msP50),ms(t.msP90),ms(t.msMax)]))
+table('errors',[['分类'],['模型调用',1],['回答',1],['最近一次'],['用户'],['会话'],['报错原文（开头）',0,1]],d.errors.map((e)=>['<span class="tag bad">'+(ERR[e.errClass]||esc(e.errClass))+'</span>',n(e.calls),n(e.turns),tm(e.last?.t),esc(e.last?.user??'—'),e.last?sidLink(e.last.sid):'',esc(e.last?.err??'')]))
+table('failures',[['时间'],['类型'],['用户'],['工作台账号'],['原因'],['分类'],['会话'],['轮',1],['序号',1],['报错原文（开头）',0,1]],d.failures.map((f)=>[tm(f.t),f.kind==='turn'?'回答':'模型调用',esc(f.user??'—'),esc(f.account??'—'),esc(f.reason??'—'),f.errClass?'<span class="tag bad">'+(ERR[f.errClass]||esc(f.errClass))+'</span>':'',sidLink(f.sid),n(f.turn),'<a data-ev="'+esc(f.sid)+'|'+f.seq+'">'+f.seq+'</a>',esc(f.err??'')]))
+table('toolerrs',[['工具'],['出错',1],['最近一次'],['会话'],['报错原文（开头）',0,1]],d.tools.filter((t)=>t.errors).map((t)=>[esc(t.name),n(t.errors),tm(t.lastErr?.t),t.lastErr?sidLink(t.lastErr.sid):'',esc(t.lastErr?.err??'')]))}
+async function session(sid){show('sess');$('sid').value=sid;const span=Math.max(Number($('range').value),86400000),to=Date.now(),qs='?from='+(to-span)+'&to='+to+'&sid='+encodeURIComponent(sid)
+const [turn,call,tool]=await Promise.all(['turn','call','tool'].map((k)=>fetch(base+'/api/rows'+qs+'&kind='+k).then((r)=>r.json()).then((j)=>j.rows||[])))
+const rows=[...turn.map((r)=>({...r,_k:'回答结束'})),...call.map((r)=>({...r,_k:r.ok?'模型调用':'模型调用失败'})),...tool.map((r)=>({...r,_k:'工具 '+(r.name||'')}))].sort((a,b)=>a.seq-b.seq||a.t-b.t)
+table('steps',[['时间'],['轮',1],['步',1],['序号',1],['事件'],['耗时',1],['首字',1],['总量',1],['直接输入',1],['缓存命中',1],['输出',1],['结果',0,1]],rows.map((r)=>[tm(r.t),n(r.turn),n(r.step),'<a data-ev="'+esc(r.sid)+'|'+r.seq+'">'+r.seq+'</a>',esc(r._k),ms(r.ms),ms(r.firstMs),n(r.total),n(r.in),n(r.cache),n(r.out),(r.errClass?'<span class="tag bad">'+(ERR[r.errClass]||esc(r.errClass))+'</span> ':'')+(r.isError?'<span class="tag bad">出错</span> ':'')+esc(r.err??r.reason??r.stop??'')+(r.backfill?' <span class="tag warn">补记</span>':'')]))}
+async function event(key){const [sid,seq]=key.split('|'),el=$('body');show('sess');el.classList.remove('hide');el.textContent='加载中…'
+const r=await fetch(base+'/api/event?sid='+encodeURIComponent(sid)+'&seq='+seq);el.textContent=r.ok?JSON.stringify((await r.json()).event??'（过大，已截断）',null,2):'取不到正文：这个会话现在不在内存里（空闲被释放，或已删除）。请到工作台打开会话 '+sid+' 的运行轨迹，看第 '+seq+' 号事件。';el.scrollIntoView({behavior:'smooth'})}
+function show(tab){for(const s of ['perf','func','sess'])$(s).classList.toggle('hide',s!==tab);for(const b of $('tabs').children)b.classList.toggle('on',b.dataset.tab===tab)}
+$('tabs').onclick=(e)=>{if(e.target.dataset.tab)show(e.target.dataset.tab)}
+document.body.addEventListener('click',(e)=>{const a=e.target.closest('a');if(!a)return;if(a.dataset.sid)session(a.dataset.sid);else if(a.dataset.ev)event(a.dataset.ev)})
+$('find').onclick=()=>{const v=$('sid').value.trim();if(v)session(v)};$('reload').onclick=load;$('range').onchange=load
+setInterval(()=>{if($('auto').checked&&!document.hidden)load()},60000);load()
+</script></body></html>
