@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { SessionTracker, classifyError, dayOf, finishOf, firstContentTime, percentile, redact, summarize, usageOf, userFromCwd } from '../lib/util.js'
+import { SessionTracker, classifyError, dayOf, finishOf, firstContentTime, llmRow, percentile, redact, summarize, usageOf, userFromCwd } from '../lib/util.js'
 
 const T0 = Date.UTC(2030, 0, 1, 15, 59, 0)          // UTC 15:59 = UTC+8 23:59
 const usage = (i, o, c) => ({ inputTokens: i, outputTokens: o, totalTokens: i + o + c, cacheReadTokens: c })
@@ -139,6 +139,39 @@ test('汇总：按人分开列 token，报错归类，长会话标出来，重�
   assert.equal(s.failures.length, 3)
   assert.equal(s.series.length, 1); assert.equal(s.series[0].running, 2); assert.equal(s.series[0].cpu, 0.5)
   assert.equal(summarize(rows, { from: T0 + 3600_000, to: T0 + 7200_000 }).total.turns, 0, '时间范围外的不算')
+})
+
+test('一次模型请求一行：成功、供应商报错、流中途抛错、被放弃，各有各的结果', () => {
+  const info = { t0: T0, provider: 'p', model: 'm', purpose: 'classify', sid: 's1' }
+  const ok = llmRow(info, { now: T0 + 900, first: T0 + 300, usage: usage(100, 20, 900), finish: { kind: 'stop' } })
+  assert.deepEqual([ok.ok, ok.ms, ok.firstMs, ok.in, ok.cache, ok.out, ok.total, ok.diff, ok.purpose, ok.sid, ok.stop], [true, 900, 300, 100, 900, 20, 1020, 0, 'classify', 's1', 'stop'])
+  const bad = llmRow(info, { now: T0 + 50, first: null, finish: { kind: 'error', failure: { message: '400: {"code":"Arrearage"}', status: 400 } } })
+  assert.deepEqual([bad.ok, bad.errClass, bad.status, bad.total, bad.firstMs], [false, 'arrears', 400, null, null])
+  const thrown = llmRow({ ...info, sid: undefined }, { now: T0 + 50, first: null, error: Object.assign(new Error('fetch failed token=abcdef123456'), { failure: { status: 502 } }) })
+  assert.deepEqual([thrown.ok, thrown.errClass, thrown.sid, thrown.status], [false, 'network', null, 502])
+  assert.ok(!thrown.err.includes('abcdef123456'))
+  const dropped = llmRow(info, { now: T0 + 50, first: T0 + 10 })
+  assert.deepEqual([dropped.ok, dropped.errClass, dropped.err], [false, 'incomplete', null])
+})
+
+test('汇总：全部模型请求里，和会话日志对得上的不重复算，对不上的归到「会话之外」并记到人', () => {
+  const meta = { sid: 's1', user: 'alice', cwd: '/w/users/alice', account: null }
+  const rows = { call: [], tool: [], turn: [], event: [], proc: [], llm: [] }
+  for (const [k, r] of run(turnEvents())) if (rows[k]) rows[k].push({ ...r, ...meta, entry: r.entry ?? 'workbench' })
+  for (const c of rows.call) rows.llm.push({ t: c.t - 3, sid: 's1', user: 'alice', cwd: '/w/users/alice', provider: 'p', model: 'm', purpose: null, ok: c.ok, ms: 100, in: c.in, cache: c.cache, out: c.out, total: c.total, errClass: c.errClass })
+  rows.llm.push({ t: T0 + 5, sid: 's1', user: 'alice', cwd: '/w/users/alice', provider: 'p', model: 'm', purpose: 'classify', ok: true, ms: 80, in: 500, cache: 0, out: 5, total: 505 })
+  rows.llm.push({ t: T0 + 2700, sid: 's1', user: 'alice', cwd: '/w/users/alice', provider: 'p', model: 'm', purpose: 'title', ok: false, ms: 20, in: null, cache: null, out: null, total: null, errClass: 'arrears', err: 'Arrearage' })
+  rows.llm.push({ t: T0 + 9000, sid: null, provider: 'p', model: 'small', purpose: null, ok: true, ms: 10, in: 7, cache: 0, out: 3, total: 10 })
+  // 和失败的那次调用几乎同时结束、也失败了，但标了用途：不能把它当成那次调用
+  rows.llm.push({ t: rows.call[0].t - 1, sid: 's1', user: 'alice', cwd: '/w/users/alice', provider: 'p', model: 'm', purpose: 'title', ok: false, ms: 5, in: null, cache: null, out: null, total: null, errClass: 'rate_limit' })
+  const s = summarize(rows, { from: T0 - 1000, to: T0 + 60_000 })
+  assert.deepEqual([s.requests.n, s.requests.failed, s.requests.outside, s.requests.outsideFailed], [7, 3, 4, 2])
+  assert.equal(s.requests.total, 3100 + 505 + 10)
+  assert.deepEqual([s.requests.outsideTokens.total, s.requests.outsideTokens.in], [515, 507])
+  assert.deepEqual(s.outside.map((p) => [p.purpose, p.model, p.calls, p.failedCalls, p.noSession, p.total]), [['classify', 'm', 1, 0, 0, 505], [null, 'small', 1, 0, 1, 10], ['title', 'm', 2, 2, 0, 0]])
+  const alice = s.callers.find((c) => c.user === 'alice')
+  assert.deepEqual([alice.total, alice.calls, alice.extraCalls, alice.extraTotal], [3100, 2, 3, 505], '会话里的不变，会话之外的另列')
+  assert.deepEqual(s.errors.find((e) => e.errClass === 'arrears').calls, 1)
 })
 
 test('口令打码', () => { assert.ok(!redact('Authorization: Bearer abcdefghijklmnop').includes('abcdefghijklmnop')) })

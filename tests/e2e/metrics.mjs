@@ -93,6 +93,16 @@ try {
   check('能按会话查流水', byS?.count === 2 && byS.rows.every((r) => r.sid === turn2.sid), brief({ count: byS?.count }))
   check('参数不对 400，别的路径 404，写请求 405', (await api('/api/rows?kind=nope')).status === 400 && (await api('/nope')).status === 404 && (await fetch(env.base + '/ops-monitor/api/summary', { method: 'POST', headers: login })).status === 405)
 
+  section('6b 每一次模型请求都有一行（不只是会话日志里的那些）')
+  const llmOk = await until(() => rows('llm').length === env.model.state.requests, 15000, '全部模型请求的流水').then(() => true, () => false)
+  check('假模型收到几次请求，流水里就有几行：起标题、回答、失败的都在', llmOk && rows('llm').length >= 6, rows('llm').length + ' / ' + env.model.state.requests)
+  const titleRows = rows('llm').filter((r) => r.purpose)
+  check('每行带模型、耗时、会话号和用户；三个会话各有一次起标题的请求，带着用途', rows('llm').every((r) => r.provider === 'mock' && typeof r.ms === 'number' && r.sid && r.user) && titleRows.length === 3 && new Set(titleRows.map((r) => r.user)).size === 3, brief(titleRows.map((r) => [r.user, r.purpose, r.ok, r.errClass])))
+  check('报用量的那次请求，这一层读到的四个数和会话日志那一层一致', rows('llm').some((r) => r.sid === call1.sid && r.in === 200 && r.cache === 1000 && r.out === 30 && r.total === 1230 && r.diff === 0))
+  const sum2 = (await api('/api/summary')).json
+  check('汇总分得清：全部请求、其中不在会话日志里的，并记到人头上', sum2?.requests?.n === env.model.state.requests && sum2.requests.outside === 3 && sum2.outside?.length === 1 && sum2.outside[0].calls === 3 && sum2.outside[0].failedCalls === 1 && sum2.callers.find((c) => c.user === 'alice')?.extraCalls === 1 && sum2.callers.find((c) => c.user === 'alice')?.total === 1230, brief(sum2?.requests) + ' ' + brief(sum2?.outside?.map((p) => [p.purpose, p.calls, p.failedCalls])))
+  check('欠费的起标题请求也归进欠费这一类', sum2?.errors?.find((e) => e.errClass === 'arrears')?.calls >= 2, brief(sum2?.errors?.map((e) => [e.errClass, e.calls, e.turns])))
+
   section('7 工作台里的提问：记到登录账号')
   const made = await env.rpc('session/create', login, { request: {} })
   const wsid = /"sessionId":"([^"]+)"/.exec(made.text)?.[1]

@@ -6,7 +6,9 @@
  *      每行带会话号和事件序号，拿着它能回到会话日志里的那个事件。
  *   2. 记 dsh 没记的：用户、入口、工作台账号、进程采样。
  *   3. 提供查询接口和页面（默认要登录）。
- * 文件：<dir>/metrics-<call|tool|turn|proc|event>-YYYYMMDD.jsonl（UTC+8 日期），<dir>/metrics-cursor.json 记每个会话处理到第几号事件。
+ *   另外包住 llm/stream，把**每一次**模型请求记成 llm 行：会话日志只有 agent 循环里的调用，起标题、压缩、
+ *   业务插件自己发的请求只有这一层看得到。包的那一层原样转交每一片，只在旁边读用量和结束帧。
+ * 文件：<dir>/metrics-<call|tool|turn|proc|event|llm>-YYYYMMDD.jsonl（UTC+8 日期），<dir>/metrics-cursor.json 记每个会话处理到第几号事件。
  * 只读观察，不改 dsh 的任何行为；自身出错只写 stderr（metrics: 开头），不影响 dsh。
  */
 import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -15,10 +17,10 @@ import { timingSafeEqual } from 'node:crypto'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
-import { SessionTracker, dayOf, summarize, userFromCwd } from './util.js'
+import { SessionTracker, dayOf, llmRow, summarize, userFromCwd } from './util.js'
 
 export const name = 'dsh-serve-metrics'
-const KINDS = ['call', 'tool', 'turn', 'proc', 'event']
+const KINDS = ['call', 'tool', 'turn', 'proc', 'event', 'llm']
 const PAGE = new URL('./page.html', import.meta.url)
 
 export function apply(ctx, config = {}) {
@@ -148,6 +150,37 @@ export function apply(ctx, config = {}) {
     live.delete(sid)
   }))
 
+  // ---------- 每一次模型请求：包住 llm/stream，原样转交，只在旁边看 ----------
+  async function* observe(source, info) {
+    let first = null, usage, finish, error
+    try {
+      for await (const chunk of source) {
+        try {
+          const type = chunk?.type
+          if (type === 'usage') usage = chunk.usage
+          else if (type === 'finish') finish = chunk.reason
+          else if (first === null) first = Date.now()
+        } catch (e) { warn('llm chunk', e) }
+        yield chunk
+      }
+    } catch (e) { error = e; throw e } finally {
+      try {
+        const row = llmRow(info, { now: Date.now(), first, usage, finish, error })
+        const entry = row.sid ? live.get(row.sid) : undefined
+        let meta = entry?.meta
+        if (!meta && row.sid) { const s = ctx.get('sessions')?.get(row.sid); if (s) meta = metaOf(s) }
+        rec('llm', { ...row, ...(meta ?? {}), ...(entry ? { entry: entry.tracker.turn?.entry ?? null, account: entry.account ?? null } : {}) })
+      } catch (e) { warn('llm row', e) }
+    }
+  }
+  ctx.on('llm/stream', (options, next) => {
+    const source = next()
+    if (disposed) return source
+    let info
+    try { info = { t0: Date.now(), provider: options?.provider, model: options?.model, purpose: options?.purpose, sid: options?.sessionId ? String(options.sessionId) : null } } catch (e) { warn('llm options', e); return source }
+    return observe(source, info)
+  }, { global: true })
+
   // ---------- 进程采样 ----------
   const eld = monitorEventLoopDelay({ resolution: 10 }); eld.enable()
   let elu = performance.eventLoopUtilization(), cpu = process.cpuUsage(), cpuAt = performance.now(), throttled = null
@@ -199,9 +232,9 @@ export function apply(ctx, config = {}) {
       if (!(from < to) || to - from > 92 * 86400_000) return send(res, 400, { error: 'bad time range (max 92 days)' })
       if (path === '/') return send(res, 200, await readFile(PAGE, 'utf8'), 'text/html; charset=utf-8')
       if (path === '/api/summary') {
-        const [call, tool, turn, proc, event] = await Promise.all(KINDS.map((k) => readKind(k, from, to)))
+        const [call, tool, turn, proc, event, llm] = await Promise.all(KINDS.map((k) => readKind(k, from, to)))
         const span = to - from, bucketMs = Number(q.get('bucket')) || (span <= 2 * 3600_000 ? 60_000 : span <= 2 * 86400_000 ? 300_000 : span <= 14 * 86400_000 ? 3600_000 : 6 * 3600_000)
-        return send(res, 200, { pod, now, ...summarize({ call, tool, turn, proc, event }, { from, to, bucketMs, longInputTokens }) })
+        return send(res, 200, { pod, now, ...summarize({ call, tool, turn, proc, event, llm }, { from, to, bucketMs, longInputTokens }) })
       }
       if (path === '/api/rows') {
         const kind = q.get('kind')
