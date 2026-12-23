@@ -75,6 +75,21 @@ const bytes = (v) => { try { return Buffer.byteLength(typeof v === 'string' ? v 
 const textOf = (content) => (Array.isArray(content) ? content.map((p) => p?.text ?? '').join('\n') : String(content ?? ''))
 
 /**
+ * 一次模型请求（llm/stream 包住的那一层）结束后出的行。会话日志只记 agent 循环里的调用，
+ * 起标题、压缩、业务插件自己发的请求（分类、改写等）不在里面，要靠这一层才数得全。
+ * info: { t0, provider, model, purpose, sid }；first: 第一片内容的时间；usage / finish: 流里见到的最后一帧；error: 流抛出的错。
+ */
+export function llmRow(info, { now, first, usage, finish, error }) {
+  const u = usageOf(usage), failure = finish?.kind === 'error' ? finish.failure ?? finish.error ?? {} : null
+  const text = error ? redact(error?.failure?.message ?? error?.message ?? String(error)) : failure ? redact(failure.message ?? JSON.stringify(failure)) : null
+  const status = error?.failure?.status ?? error?.status ?? failure?.status ?? null
+  const ok = !error && !!finish && finish.kind !== 'error'
+  return { t: now, t0: info.t0, ms: Math.max(0, now - info.t0), firstMs: first === null || first === undefined ? null : Math.max(0, first - info.t0), sid: info.sid ?? null, provider: info.provider ?? null, model: info.model ?? null, purpose: info.purpose ?? null,
+    ok, stop: finish?.kind ?? null, in: u.in, cache: u.cache, cacheWrite: u.cacheWrite, out: u.out, reasoning: u.reasoning, total: u.total, diff: u.diff,
+    ...(ok ? {} : { errClass: text ? classifyError(text, status) : 'incomplete', err: text ? clip(text) : null, status }) }
+}
+
+/**
  * 一个会话的状态机：喂会话事件，吐流水行 [kind, row]。kind 是 call / tool / turn / event。
  * 行里的 seq 是产生这一行的那个会话事件的序号，t 是那个事件自带的时间（毫秒）。
  */
@@ -158,7 +173,10 @@ const sum = (o, k, v) => { o[k] = (o[k] ?? 0) + (v ?? 0) }
 const dedup = (rows) => { const seen = new Set(); return rows.filter((r) => { const k = r.sid + '#' + r.seq + '#' + (r.callId ?? ''); if (seen.has(k)) return false; seen.add(k); return true }) }
 
 /**
- * 把一段时间的流水汇总成页面要的数据。rows = { call, tool, turn, proc, event }，各是行数组。
+ * 把一段时间的流水汇总成页面要的数据。rows = { call, tool, turn, proc, event, llm }，各是行数组。
+ * llm 是全部模型请求，call 是其中记进了会话日志的那部分：两边一一配对——同一会话、结束时间相差 2 秒内、
+ * 成败相同、总量相同（有一边没有总量时不比），而且 llm 行没标用途（agent 循环发的请求不标用途）。
+ * 配不上的 llm 行就是会话日志之外的请求（起标题、压缩、业务插件自己发的）。
  * 同一个（会话号, 序号）出现两次（补漏和实时都记了）只算一次。
  */
 export function summarize(rows, { from, to, bucketMs = 300_000, longInputTokens = 50_000, top = 200 } = {}) {
@@ -202,10 +220,31 @@ export function summarize(rows, { from, to, bucketMs = 300_000, longInputTokens 
     if (_proc) { const mx = (k) => (_proc.length ? Math.max(..._proc.map((p) => p[k] ?? 0)) : null), av = (k) => (_proc.length ? +(_proc.reduce((s, p) => s + (p[k] ?? 0), 0) / _proc.length).toFixed(3) : null)
       Object.assign(x, { cpu: av('cpu'), cpuMax: mx('cpu'), eldP99: mx('eldP99'), rss: mx('rss'), heap: mx('heap'), memPct: mx('memPct'), running: mx('running'), sessions: mx('sessions') }) }
     return x }
+  // 全部模型请求，和其中不在会话日志里的
+  const llms = (rows.llm ?? []).filter(within), bySid = new Map()
+  for (const r of calls) { if (!bySid.has(r.sid)) bySid.set(r.sid, []); bySid.get(r.sid).push({ t: r.t, ok: !!r.ok, total: r.total ?? null, used: false }) }
+  const pairs = (r, c) => !c.used && c.ok === !!r.ok && Math.abs(c.t - r.t) <= 2000 && (c.total === null || (r.total ?? null) === null || c.total === r.total)
+  const requests = { n: llms.length, failed: 0, ...tok(), outside: 0, outsideFailed: 0, outsideTokens: tok() }, purposes = new Map()
+  for (const r of llms) {
+    if (!r.ok) requests.failed += 1
+    addTok(requests, r)
+    let best = null
+    if (!r.purpose) for (const c of bySid.get(r.sid) ?? []) if (pairs(r, c) && (!best || Math.abs(c.t - r.t) < Math.abs(best.t - r.t))) best = c
+    if (best) { best.used = true; continue }
+    requests.outside += 1; if (!r.ok) requests.outsideFailed += 1; addTok(requests.outsideTokens, r)
+    const pk = [r.purpose ?? '', r.provider ?? '', r.model ?? ''].join('|')
+    if (!purposes.has(pk)) purposes.set(pk, { purpose: r.purpose ?? null, provider: r.provider ?? null, model: r.model ?? null, calls: 0, failedCalls: 0, noSession: 0, ...tok(), _ms: [] })
+    const p = purposes.get(pk); p.calls += 1; if (!r.ok) p.failedCalls += 1; if (!r.sid) p.noSession += 1; addTok(p, r); p._ms.push(r.ms)
+    if (!r.ok) err(r.errClass ?? 'other', r, 'calls')
+    // 记到这个会话所属的人头上（同一用户 + 工作区的第一行）
+    const owner = [...callers.values()].find((c) => c.cwd === (r.cwd ?? null) && c.user === (r.user ?? null)) ?? (r.sid ? callerOf(r) : null)
+    if (owner) { owner.extraCalls = (owner.extraCalls ?? 0) + 1; owner.extraTotal = (owner.extraTotal ?? 0) + (r.total ?? 0) }
+  }
   const failures = [...turns.filter((r) => r.reason && r.reason !== 'completed'), ...calls.filter((r) => !r.ok)].sort((a, b) => b.t - a.t).slice(0, top)
     .map((r) => ({ kind: 'ok' in r ? 'call' : 'turn', t: r.t, sid: r.sid, seq: r.seq, turn: r.turn, user: r.user ?? null, account: r.account ?? null, entry: r.entry ?? null, cwd: r.cwd ?? null, reason: r.reason ?? r.stop ?? null, errClass: r.errClass ?? null, err: r.err ?? null, qSeq: r.qSeq ?? null, model: r.model ?? null }))
   return {
-    from, to, bucketMs, total,
+    from, to, bucketMs, total, requests,
+    outside: [...purposes.values()].map(stat).sort((a, b) => b.total - a.total || b.calls - a.calls),
     callers: [...callers.values()].sort((a, b) => b.total - a.total || b.turns - a.turns),
     models: [...models.values()].map(stat).sort((a, b) => b.total - a.total),
     errors: [...errors.values()].sort((a, b) => b.calls + b.turns - (a.calls + a.turns)),

@@ -8,9 +8,9 @@
 | --- | --- |
 | 会话日志里能统计的小字段（时间、模型、用量、耗时、工具名、结束原因、报错原文的开头 300 字符） | 提出来，每发生一次记一行，才能跨会话按时间、按人、按报错查 |
 | 正文（提问、回答、思考、工具参数和返回、提示词） | **不记**。每行带「会话号 + 事件序号」，拿着它回会话日志取 |
-| dsh 没记的（用户、入口、工作台账号、进程负载） | 只有这里有 |
+| dsh 没记的（用户、入口、工作台账号、进程负载；**不经过会话日志的模型请求**） | 只有这里有 |
 
-插件只读观察，不改 dsh 的行为；自己出错只写 stderr（`metrics:` 开头的行），不影响 dsh。
+插件只观察，不改 dsh 的行为；自己出错只写 stderr（`metrics:` 开头的行），不影响 dsh。唯一「站在路上」的地方是模型请求：为了数全每一次请求，它包住 dsh 的 `llm/stream`，**把每一片原样转交**，只在旁边读用量帧和结束帧。
 
 | 文件 | 说明 |
 | --- | --- |
@@ -27,7 +27,8 @@
 
 | 类别 | 一行是什么 | 主要字段 |
 | --- | --- | --- |
-| `call` | 一次模型调用，失败和被重试的也各一行 | `turn`、`step`、`ok`、`attempt`（第几次尝试）、`provider`、`model`、`responseId`、`stop`、用量（见下）、`firstMs`（首字）、`ms`（整次）、`entry`、`account`；失败时 `errClass`、`err`、`status`、`code`、`requestId` |
+| `llm` | **每一次模型请求**，不管是谁发的：agent 循环、起标题、压缩、业务插件自己发的（分类、改写等） | `provider`、`model`、`purpose`（发起方标的用途，agent 循环不标）、`sid`（发起方带了会话号才有）、`ok`、`stop`、用量、`firstMs`、`ms`；失败时 `errClass`、`err`、`status`。这类行**没有 `seq`**：它不对应会话事件 |
+| `call` | 会话日志里的一次模型调用（agent 循环发的），失败和被重试的也各一行 | `turn`、`step`、`ok`、`attempt`（第几次尝试）、`provider`、`model`、`responseId`、`stop`、用量（见下）、`firstMs`（首字）、`ms`（整次）、`entry`、`account`；失败时 `errClass`、`err`、`status`、`code`、`requestId` |
 | `tool` | 一次工具调用 | `name`、`callId`、`callSeq`（调用事件的序号，`seq` 是返回事件的）、`ms`、`isError`、`err`、`argBytes`、`resBytes`；到这一轮结束还没返回的带 `lost: true` |
 | `turn` | 一轮回答 | `turn`、`seq0`（开始事件）、`qSeq`（提问事件）、`entry`、`account`、`ms`、`steps`、`calls`、`failedCalls`、`tools`、`toolErrors`、用量合计、`maxIn`（单次调用的最大输入）、`reason`（`completed` / `error` / `aborted` / `max-tokens`）、`errClass`、`err` |
 | `proc` | 每 `procIntervalMs` 一次进程采样 | `cpu`（核）、`elu`、`eldP50` / `eldP99` / `eldMax`（事件循环延迟，毫秒）、`heap` / `rss` / `mem` / `memMax`（MB）、`memPct`、`throttled`、`sessions`（内存里的会话）、`running`（正在回答的会话）、`rows` / `dropped`（本插件写了多少行、写盘失败丢了多少行） |
@@ -45,6 +46,8 @@
 | `diff` | 核对差 = `total` −（`in` + `cache` + `cacheWrite` + `out`）。不为 0 说明这个供应商的口径和这里理解的不一样 |
 
 供应商没返回的字段记 `null`，不记 0。
+
+**`llm` 和 `call` 的关系**：agent 循环发的请求两边都有（`llm` 是请求那一层看到的，`call` 是会话日志里记下的，带序号，能回到正文）。汇总时两边一一配对——同一会话、结束时间相差 2 秒内、成败相同、总量相同、`llm` 行没标用途——配不上的 `llm` 行算「会话日志之外的请求」，另列，不和会话里的混在一起。全部模型请求的总数和 token 以 `llm` 为准。
 
 **报错分类**（`errClass`）：`arrears` 欠费、`rate_limit` 限流、`context` 上下文超长、`auth` 鉴权、`blocked` 被拦截、`timeout` 超时、`network` 网络、`server` 服务端、`incomplete` 调用中断、`other`。按报错原文和状态码判断，规则在 `lib/util.js` 的 `classifyError`。
 
@@ -76,7 +79,7 @@
 | 路径 | 返回 |
 | --- | --- |
 | `/` | 页面：性能（谁在用、数字卡、曲线、模型、工具）、功能（报错分类、失败的回答和调用、工具报错）、按会话查 |
-| `/api/summary?from=&to=&bucket=` | 汇总：`total`、`callers`（按用户 × 入口 × 账号 × 工作区，token 分开）、`models`、`tools`、`errors`、`series`（时间序列）、`failures`、`latestProc` |
+| `/api/summary?from=&to=&bucket=` | 汇总：`total`（会话日志里的）、`requests`（全部模型请求，和其中会话日志之外的）、`outside`（会话之外的请求按用途）、`callers`（按用户 × 入口 × 账号 × 工作区，token 分开；会话之外的请求另两列）、`models`、`tools`、`errors`、`series`（时间序列）、`failures`、`latestProc` |
 | `/api/rows?kind=&from=&to=&sid=&user=&limit=` | 原始流水行，做报表、对账用 |
 | `/api/event?sid=&seq=` | 会话日志里的那个事件（正文） |
 
@@ -99,7 +102,9 @@
 
 ## 已知限制
 
-- **起标题的模型调用没有用量**：dsh 给新会话起标题时单独调一次模型，会话日志里不记它的用量。流水只记一条 `title/llm-request`（次数和模型），token 不在任何合计里。
+- **会话日志之外的请求只在装了本插件之后才有记录**：起标题、压缩、业务插件自己发的模型请求不进会话日志，补漏补不回来；装插件之前的这部分用量无从得知。
+- `llm` 行归到人靠发起方带的会话号；业务插件发请求时没带会话号的，这一行没有用户（汇总里「没带会话号」一列）。
+- `llm` 行按请求那一层记：dsh 内部重试时是每次尝试一行还是整个请求一行，取决于重试逻辑在这一层的里面还是外面，**没有核实**。
 - 多实例：每个实例写自己的目录、页面只显示当前实例。
 - 正文只取得到内存里的会话（见上）。
 - 汇总现算：时间范围很长、流水很大时会慢，未测过上限。
