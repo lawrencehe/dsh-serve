@@ -104,9 +104,9 @@ try {
   check('欠费的起标题请求也归进欠费这一类', sum2?.errors?.find((e) => e.errClass === 'arrears')?.calls >= 2, brief(sum2?.errors?.map((e) => [e.errClass, e.calls, e.turns])))
 
   section('6c 插件在处理模型请求时自己又发了一次：不重复算，也不漏算')
-  await ask('dave', '第1问：转述 报用量')
+  const ad = await ask('dave', '第1问：转述 报用量')
   const dturn = await wait('turn', (r) => r.user === 'dave', '转述那一轮的流水')
-  await ask('erin', '第1问：先问')
+  const ae = await ask('erin', '第1问：先问')
   const eturn = await wait('turn', (r) => r.user === 'erin', '先问再答那一轮的流水')
   const real = () => rows('llm').filter((r) => !r.relay)
   const nestOk = await until(() => real().length === env.model.state.requests, 15000, '嵌套请求的流水').then(() => true, () => false)
@@ -116,6 +116,24 @@ try {
   check('去掉转交的那一行，流水行数和假模型收到的请求数一致', nestOk, real().length + ' / ' + env.model.state.requests + '（另有转交 ' + (rows('llm').length - real().length) + ' 行）')
   const sum3 = (await api('/api/summary')).json, dave = sum3?.callers?.find((c) => c.user === 'dave'), erin = sum3?.callers?.find((c) => c.user === 'erin')
   check('汇总里全部请求数等于假模型收到的；转述的那次只算会话里的一次，先问的那次另算一次会话之外', sum3?.requests?.n === env.model.state.requests && sum3.requests.relayed === 1 && dave?.calls === 1 && dave?.total === 1230 && dave?.extraCalls === 1 && erin?.calls === 1 && erin?.extraCalls === 2, brief({ n: sum3?.requests?.n, relayed: sum3?.requests?.relayed, dave: [dave?.calls, dave?.total, dave?.extraCalls], erin: [erin?.calls, erin?.extraCalls] }))
+
+  section('6d 站在模型请求通道上，不能碰坏回答：内容原样、能中途停止、停止后能接着问')
+  check('经过两层转交的回答内容原样到达用户', ad.status === 200 && ad.answer.includes('看到1个提问。') && ae.status === 200 && ae.answer.includes('看到1个提问。') && a1.answer.includes('看到1个提问。'), brief([ad.answer, ae.answer]))
+  const slowRes = await fetch(env.base + '/v1/chat-messages', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ query: '第1问：慢答', user: 'frank', conversation_id: '', inputs: {}, response_mode: 'streaming' }) })
+  const reader = slowRes.body.getReader(), dec = new TextDecoder()
+  let sse = '', taskId = '', convId = '', stoppedAt = 0
+  const pump = (async () => { for (;;) { const { done, value } = await reader.read(); if (done) return; sse += dec.decode(value, { stream: true }); taskId ||= /"task_id":"([^"]+)"/.exec(sse)?.[1] ?? ''; convId ||= /"conversation_id":"([^"]+)"/.exec(sse)?.[1] ?? '' } })()
+  const slowBefore = env.model.state.slowStarted
+  await until(() => taskId && /慢\d/.test(sse), 20000, '慢答开始往外流').catch(() => undefined)
+  const t0 = Date.now()
+  const stopRes = await fetch(env.base + '/v1/chat-messages/' + taskId + '/stop', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ user: 'frank' }) })
+  await Promise.race([pump, sleep(8000)]); stoppedAt = Date.now() - t0
+  check('回答到一半叫停：马上停下（没装时也是这样），已经流出来的内容在', stopRes.status === 200 && stoppedAt < 5000 && /慢0 /.test(sse) && !/慢199 /.test(sse), stopRes.status + ' ' + stoppedAt + ' ms，流出 ' + (sse.match(/慢\d+ /g)?.length ?? 0) + ' 片，慢答 ' + slowBefore + ' → ' + env.model.state.slowStarted)
+  const fturn = await wait('turn', (r) => r.user === 'frank', '被叫停那一轮的流水')
+  const fllm = await wait('llm', (r) => r.sid === fturn?.sid && !r.purpose, '被叫停那次请求的流水')
+  check('被叫停的那次请求也记了一行，标成没完成', fturn?.reason === 'aborted' && fllm && fllm.ok === false, brief([fturn?.reason, fllm?.ok, fllm?.stop, fllm?.errClass]))
+  const again = await ask('frank', '第2问：报用量', convId)
+  check('停止后同一会话接着问，照常回答', again.status === 200 && again.answer.includes('看到2个提问。'), again.status + ' ' + brief(again.answer))
 
   section('7 工作台里的提问：记到登录账号')
   const made = await env.rpc('session/create', login, { request: {} })

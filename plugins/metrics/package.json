@@ -1,6 +1,6 @@
 {
   "name": "@dsh-serve/dsh-plugin-metrics",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "DSH 插件：监控流水——每次模型调用、工具调用、每轮回答和进程采样，带会话号和事件序号，可回到会话日志；附查询接口和页面",
   "type": "module",
   "main": "lib/index.js",

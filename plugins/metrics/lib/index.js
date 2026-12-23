@@ -18,6 +18,7 @@ import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
+import { passThrough } from './passthrough.js'
 import { SessionTracker, dayOf, llmRow, summarize, userFromCwd } from './util.js'
 
 export const name = 'dsh-serve-metrics'
@@ -157,26 +158,18 @@ export function apply(ctx, config = {}) {
   // 外层如果只是把内层的用量帧转交出去（自己没有再发请求），标成 relay，汇总时不算一次请求。
   const nesting = new AsyncLocalStorage()
   const sameUsage = (a, b) => !!a && !!b && a.total !== null && a.total > 0 && a.in === b.in && a.cache === b.cache && a.out === b.out && a.total === b.total
-  async function* observe(source, info, scope) {
-    const it = source[Symbol.asyncIterator]?.() ?? source[Symbol.iterator]()
-    let first = null, usage, usageChunk, finish, error, ended = false
-    try {
-      for (;;) {
-        let step
-        try { step = await nesting.run(scope, () => it.next()) } catch (e) { ended = true; throw e }
-        if (step.done) { ended = true; return step.value }
-        const chunk = step.value
-        try {
-          const type = chunk?.type
-          if (type === 'usage') { usage = chunk.usage; usageChunk = chunk }
-          else if (type === 'finish') finish = chunk.reason
-          else if (first === null) first = Date.now()
-        } catch (e) { warn('llm chunk', e) }
-        yield chunk
-      }
-    } catch (e) { error = e; throw e } finally {
-      if (!ended) { try { await nesting.run(scope, () => it.return?.()) } catch (e) { warn('llm return', e) } }
-      try {
+  function observe(source, info, scope) {
+    let first = null, usage, usageChunk, finish
+    return passThrough(source, {
+      wrap: (fn) => nesting.run(scope, fn),
+      onError: (where, e) => warn('llm ' + where, e),
+      onChunk(chunk) {
+        const type = chunk?.type
+        if (type === 'usage') { usage = chunk.usage; usageChunk = chunk }
+        else if (type === 'finish') finish = chunk.reason
+        else if (first === null) first = Date.now()
+      },
+      onEnd({ error }) {
         const row = llmRow(info, { now: Date.now(), first, usage, finish, error })
         if (scope.parent) { row.nested = true; if (info.sidFromOuter) row.sidFromOuter = true; scope.parent.inner.push({ chunk: usageChunk, usage, row }) }
         if (scope.inner.some((k) => (usageChunk && (k.chunk === usageChunk || k.usage === usage)) || sameUsage(k.row, row))) row.relay = true
@@ -184,8 +177,8 @@ export function apply(ctx, config = {}) {
         let meta = entry?.meta
         if (!meta && row.sid) { const s = ctx.get('sessions')?.get(row.sid); if (s) meta = metaOf(s) }
         rec('llm', { ...row, ...(meta ?? {}), ...(entry ? { entry: entry.tracker.turn?.entry ?? null, account: entry.account ?? null } : {}) })
-      } catch (e) { warn('llm row', e) }
-    }
+      },
+    })
   }
   ctx.on('llm/stream', (options, next) => {
     if (disposed) return next()
