@@ -91,7 +91,7 @@ deploy/router/route.sh list                       # 每个实例的状态和人�
 加一个：
 
 1. 看节点放不放得下新 Pod 的 request；看 NAS 的 `instances/` 下、路由表和路由组件的固定地址表里有没有和新 Pod 重名的旧实例，有就先清掉（会话库里旧会话的 `writer_instance` 留着旧名字没关系，只要没有没到期的 `active_until`）。
-2. 清单模板里的副本数加一，渲染、应用，等新 Pod 就绪。数据目录由启动前步骤自动建好；插件和模型配置在 `releases/` 里，各实例共用。
+2. 清单模板里的副本数加一，渲染、应用，等新 Pod 就绪。数据目录由启动前步骤自动建好；插件和模型配置在 `releases/` 里，各实例共用。**在工作台网页上填的 key 不共用**：它们在各实例自己的 `.credentials.yaml` 里，新实例上没有，加实例前先改成由 Secret 统一下发的环境变量。多实例后也不要再在网页上装插件：只有当前实例会当场加载。
 3. 从路由组件的 Pod 里带 key 访问 `http://<新 Pod 名>.<dsh 名>-headless.<命名空间>.svc.cluster.local:<dsh 端口>/v1/parameters`，返回 200。
 4. `route.sh add <新 Pod 名>`：从这时起新用户会分过去，老用户不动。
 
