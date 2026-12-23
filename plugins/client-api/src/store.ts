@@ -180,6 +180,26 @@ export class ConversationStore {
     this.dataOf(c.user).conversations[c.id] = c
   }
 
+  /** 文件里的会话 id，第一次用到时读一遍；之后新建的都在内存里 */
+  private filed: Promise<Set<string>> | undefined
+
+  /** 这些 id 里有没有经本接口建的会话，不管是谁的、删没删。读不了就抛错，不当作「没有」 */
+  async ownsAny(ids: string[]): Promise<boolean> {
+    if (this.holdsAny(ids)) return true
+    const filed = await (this.filed ??= this.readIds().catch((error: unknown) => { this.filed = undefined; throw error }))
+    return ids.some(id => filed.has(id))
+  }
+
+  protected holdsAny(ids: string[]): boolean {
+    return [...this.users.values()].some(data => ids.some(id => Object.hasOwn(data.conversations, id)))
+  }
+
+  private async readIds(): Promise<Set<string>> {
+    const folder = join(this.dir, 'users')
+    const all = await Promise.all((await readdir(folder)).filter(f => f.endsWith('.json')).map(f => readJsonFile<UserData>(join(folder, f))))
+    return new Set(all.flatMap(data => Object.keys(data?.conversations ?? {})))
+  }
+
   /** user 的会话，按更新时间倒序；lastId 之后的那一页 */
   list(user: string, limit: number, lastId?: string | null): { data: ConversationRecord[]; hasMore: boolean } {
     let all = Object.values(this.users.get(user)?.conversations ?? {})

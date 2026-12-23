@@ -164,6 +164,17 @@ export class PgConversationStore extends ConversationStore {
     return rows[0] && JSON.parse(rows[0].data) as StoredFile
   }
 
+  /** 已确认是用户会话的 id。这个结论不会变，不用再查 */
+  private readonly owned = new Set<string>()
+
+  /** 按主键查，所以别的容器建的也认得；删除只改状态、行还在 */
+  override async ownsAny(ids: string[]): Promise<boolean> {
+    if (ids.some(id => this.owned.has(id)) || this.holdsAny(ids)) return true
+    const { rows } = await this.pool.query<{ id: string }>(`SELECT id FROM ${TABLE} WHERE id = ANY($1::text[])`, [ids])
+    for (const row of rows) this.owned.add(row.id)
+    return rows.length > 0
+  }
+
   private async refresh(user: string): Promise<void> {
     for (const c of [...this.dirty.get(user) ?? []]) await this.enqueue(c)
     const data: UserData = this.users.get(user) ?? { user, conversations: {} }

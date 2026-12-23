@@ -82,7 +82,7 @@ interface Harness {
   close(): Promise<void>
 }
 
-async function startHarness(options: { presets?: boolean; script?: FakeAgent['script']; disposeMs?: number; config?: Partial<Config>; workspaces?: 'none' | 'broken'; attachments?: unknown; persistence?: unknown; resumeError?: () => Error | undefined } = {}): Promise<Harness> {
+async function startHarness(options: { presets?: boolean; script?: FakeAgent['script']; disposeMs?: number; config?: Partial<Config>; workspaces?: 'none' | 'broken'; archived?: string[]; attachments?: unknown; persistence?: unknown; resumeError?: () => Error | undefined } = {}): Promise<Harness> {
   await harnessHooks.beforeStart?.()
   const dir = await mkdtemp(join(tmpdir(), 'client-api-plugin-'))
   const bus = new Bus()
@@ -100,6 +100,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
   if (options.persistence) services.sessionPersistence = options.persistence
   if (options.presets !== false) services.agentPresets = { mount: async (_ctx: unknown, id: string) => { mounted.push(id) } }
   if (options.workspaces !== 'none') services.workspaceRegistry = {
+    archivedSessionIds: options.archived ?? [],
     create: async (path: string, title: string) => {
       if (options.workspaces === 'broken') throw new Error('登记失败')
       assert.ok((await stat(path)).isDirectory(), '真实的 registry 要求目录已存在')
@@ -133,6 +134,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
     agents: { get: (id: string) => agents.get(id), create: open, resume: open },
     agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
     get: (name: string) => services[name],
+    inject: () => {},   // 没有工作台网关的组合：只读那部分不加载
     provide: (name: string, value: unknown) => { services[name] = value },
     on: (name: string, fn: Listener) => bus.on(name, fn),
     effect: (fn: () => unknown) => { fn(); return () => {} },
@@ -977,4 +979,19 @@ test('本轮用户：真实 cordis 里，别的插件用 ctx.get 就能取到；
     await fiber.dispose()
     assert.equal(business.get('dshServeTurnUser'), undefined)
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('会话已被归档：返回 400 conversation_archived，不去问模型；恢复后照常', async () => {
+  const archived: string[] = []
+  const x = await startHarness({ archived })
+  try {
+    const ask = async (id: string): Promise<{ status: number; body: any }> => { const r = await post(x.base + '/chat-messages', { query: 'q', user: 'u1', response_mode: 'blocking', conversation_id: id, inputs: {} }); return { status: r.status, body: await r.json() } }
+    const id = (await ask('')).body.conversation_id as string
+    archived.push(id)
+    const refused = await ask(id)
+    assert.deepEqual([refused.status, refused.body.code], [400, 'conversation_archived'])
+    assert.equal(x.agents.get(id)!.received.length, 1)
+    archived.pop()
+    assert.equal((await ask(id)).status, 200)
+  } finally { await x.close() }
 })

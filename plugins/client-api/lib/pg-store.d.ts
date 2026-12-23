@@ -28,6 +28,10 @@ export declare class PgConversationStore extends ConversationStore {
     putFile(user: string, file: StoredFile): Promise<void>;
     getFile(user: string, id: string): Promise<StoredFile | undefined>;
     findFile(user: string, kind: AttachmentKind, sha256: string): Promise<StoredFile | undefined>;
+    /** 已确认是用户会话的 id。这个结论不会变，不用再查 */
+    private readonly owned;
+    /** 按主键查，所以别的容器建的也认得；删除只改状态、行还在 */
+    ownsAny(ids: string[]): Promise<boolean>;
     private refresh;
     /** 写一次。库里的版本不是自己上次见到的，就并进对方的改动再写 */
     private swap;

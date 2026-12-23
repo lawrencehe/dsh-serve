@@ -56,9 +56,10 @@ const unholePg = () => { pgHole = false; for (const s of [...links, ...held]) s.
 
 // ---------- 两个 dsh 实例：各自的 DSH_HOME，共用库和工作目录（多实例部署里 /workspace 是共用的 NAS 目录） ----------
 const shared = mkdtempSync(join(tmpdir(), 'router-e2e-shared-'))
+// 关掉工作台只读：L04、L06、L07 考的是工作台恢复了会话、拿走写入权之后用户还能不能续聊；只读时工作台不恢复会话，造不出这个场面（那是 W11 的事）
 const makeInstance = (name) => createEnv({
   name: 'router-' + name, plugins: ['session-postgres', 'client-api', 'proxy-auth'], env: { DSH_SERVE_CLIENT_API_KEY: KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY, DSH_SERVE_INSTANCE: name, ...pgEnv() },
-  patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + shared + "', agentPreset: minimal, registerUserWorkspaces: false}\n",
+  patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + shared + "', agentPreset: minimal, registerUserWorkspaces: false, clientSessionsReadonly: false}\n",
 })
 const envs = { 'dsh-0': await makeInstance('dsh-0'), 'dsh-1': await makeInstance('dsh-1') }
 const main = envs['dsh-0']

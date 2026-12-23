@@ -38,6 +38,7 @@ import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componen
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem } from "./files.js";
 import { PgConversationStore, pgFromEnv } from "./pg-store.js";
 import { ConversationStore, userKey } from "./store.js";
+import { guardWorkbench } from "./workbench-readonly.js";
 export * from "./protocol.js";
 export { ConversationStore, userKey } from "./store.js";
 export const name = 'dsh-serve-client-api';
@@ -67,6 +68,8 @@ export const Config = z.object({
         .description('同时进行的回答数上限，超过时返回 429 too_many_requests。0 表示不限'),
     maxConcurrentUploads: z.natural().min(1).default(8).description('同时处理的上传数，超出的排队'),
     fileUrlSeconds: z.natural().min(60).default(24 * 3600).description('附件地址的有效期；历史消息每次读取都重新生成'),
+    clientSessionsReadonly: z.boolean().default(true)
+        .description('工作台上只能查看经本接口建的用户会话，不能发消息、停止、改名、归档等；分叉出来的新会话不受限'),
 });
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 function sendJson(res, status, body) {
@@ -181,6 +184,26 @@ export function apply(ctx, config) {
             return turn && !turn.stopped ? turn.user : undefined;
         },
     });
+    // busy / live：正在建、还没存进归属记录的会话也算
+    if (config.clientSessionsReadonly) {
+        ctx.inject(['typertGateway'], (scope) => {
+            guardWorkbench(scope, async (ids) => {
+                if (ids.some(id => busy.has(id) || live.has(id)))
+                    return true;
+                await ensureReady();
+                return store.ownsAny(ids);
+            });
+        });
+    }
+    /** dsh 不让已归档的会话调用模型，提问只会得到空白回答；工作区注册表没有或没就绪时当作没归档 */
+    function isArchived(id) {
+        try {
+            return ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(id) ?? false;
+        }
+        catch {
+            return false;
+        }
+    }
     const uploads = new Slots(config.maxConcurrentUploads);
     const attachments = () => ctx.get('attachments');
     /** 附件的临时地址；没有 OSS 时为 null。生成失败只告警，不影响历史消息的文字 */
@@ -416,6 +439,10 @@ export function apply(ctx, config) {
             conv = store.get(conversationId, user);
             if (!conv)
                 return sendError(res, 404, 'not_found', 'Conversation Not Exists.');
+        }
+        if (!isNew && isArchived(conversationId)) {
+            ctx.logger.warn('client-api: 会话已被归档，拒绝提问 session=%s', conversationId);
+            return sendError(res, 400, 'conversation_archived', '这个会话已被归档，不能继续提问，请新建会话');
         }
         const files = await resolveFiles(body.files, user);
         if (busy.has(conversationId))

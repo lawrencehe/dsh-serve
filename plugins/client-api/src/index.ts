@@ -50,6 +50,7 @@ import {
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem, type Attachments, type StoredFile } from './files.ts'
 import { PgConversationStore, pgFromEnv } from './pg-store.ts'
 import { ConversationStore, userKey, type ConversationRecord, type MessageRecord } from './store.ts'
+import { guardWorkbench } from './workbench-readonly.ts'
 
 export * from './protocol.ts'
 export { ConversationStore, userKey } from './store.ts'
@@ -96,6 +97,7 @@ export interface Config {
   maxConcurrentTurns: number
   maxConcurrentUploads: number
   fileUrlSeconds: number
+  clientSessionsReadonly: boolean
 }
 
 export const DEFAULT_CONTEXT_KEYS = ['scene', 'channel', 'user_id', 'role_id', 'reference_time', 'language']
@@ -123,6 +125,8 @@ export const Config: z<Config> = z.object({
     .description('同时进行的回答数上限，超过时返回 429 too_many_requests。0 表示不限'),
   maxConcurrentUploads: z.natural().min(1).default(8).description('同时处理的上传数，超出的排队'),
   fileUrlSeconds: z.natural().min(60).default(24 * 3600).description('附件地址的有效期；历史消息每次读取都重新生成'),
+  clientSessionsReadonly: z.boolean().default(true)
+    .description('工作台上只能查看经本接口建的用户会话，不能发消息、停止、改名、归档等；分叉出来的新会话不受限'),
 })
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000)
@@ -255,6 +259,21 @@ export function apply(ctx: Context, config: Config): void {
       return turn && !turn.stopped ? turn.user : undefined
     },
   })
+  // busy / live：正在建、还没存进归属记录的会话也算
+  if (config.clientSessionsReadonly) {
+    ctx.inject(['typertGateway' as never], (scope: Context) => {
+      guardWorkbench(scope, async (ids) => {
+        if (ids.some(id => busy.has(id) || live.has(id))) return true
+        await ensureReady()
+        return store.ownsAny(ids)
+      })
+    })
+  }
+
+  /** dsh 不让已归档的会话调用模型，提问只会得到空白回答；工作区注册表没有或没就绪时当作没归档 */
+  function isArchived(id: string): boolean {
+    try { return ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(id as SessionId) ?? false } catch { return false }
+  }
   const uploads = new Slots(config.maxConcurrentUploads)
   const attachments = (): Attachments | undefined => ctx.get('attachments') as Attachments | undefined
 
@@ -457,6 +476,10 @@ export function apply(ctx: Context, config: Config): void {
     } else {
       conv = store.get(conversationId, user)
       if (!conv) return sendError(res, 404, 'not_found', 'Conversation Not Exists.')
+    }
+    if (!isNew && isArchived(conversationId)) {
+      ctx.logger.warn('client-api: 会话已被归档，拒绝提问 session=%s', conversationId)
+      return sendError(res, 400, 'conversation_archived', '这个会话已被归档，不能继续提问，请新建会话')
     }
     const files = await resolveFiles(body.files, user)
     if (busy.has(conversationId)) return sendError(res, 400, 'conversation_busy', '上一条回复还没结束')

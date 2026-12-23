@@ -181,6 +181,18 @@ describe('PG 会话索引', { skip: !hasPg }, () => {
     assert.equal(await readFile(old.fileOf('f-a'), 'utf8'), before)
   })
 
+  test('ownsAny：别的容器建的、已删除的都认得；库断开时已确认过的仍认得，其余报错', async () => {
+    const a = await open(), b = await open()
+    await a.loadUser('own')
+    a.put(conv('own1', 'own', 1)); a.put({ ...conv('own2', 'own', 2), status: 'deleted' }); a.put(conv('own3', 'own', 3)); await a.save('own')
+    assert.deepEqual([await b.ownsAny(['own1']), await b.ownsAny(['x', 'own2']), await b.ownsAny(['x'])], [true, true, false])
+    const cut = await open({ port: 1 }, false)
+    await assert.rejects(cut.ownsAny(['own3']))
+    ;(b as unknown as { pool: { query: unknown } }).pool.query = async () => { throw new Error('库断了') }
+    assert.equal(await b.ownsAny(['own1']), true)
+    await assert.rejects(b.ownsAny(['own3']))
+  })
+
   test('6 个容器同时首次启动，建表不冲突', async () => {
     await base.db.query('DROP TABLE client_api_conversations; DROP SEQUENCE client_api_rev')
     const all = await Promise.all(Array.from({ length: 6 }, () => open({}, false)))

@@ -42,6 +42,7 @@ export interface Config {
     maxConcurrentTurns: number;
     maxConcurrentUploads: number;
     fileUrlSeconds: number;
+    clientSessionsReadonly: boolean;
 }
 export declare const DEFAULT_CONTEXT_KEYS: string[];
 export declare const Config: z<Config>;

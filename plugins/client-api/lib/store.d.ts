@@ -64,6 +64,12 @@ export declare class ConversationStore {
     /** 属于 user 且未删除的会话；不存在或不属于该用户时返回 undefined（调用方一律按「不存在」处理，不泄露存在性） */
     get(id: string, user: string): ConversationRecord | undefined;
     put(c: ConversationRecord): void;
+    /** 文件里的会话 id，第一次用到时读一遍；之后新建的都在内存里 */
+    private filed;
+    /** 这些 id 里有没有经本接口建的会话，不管是谁的、删没删。读不了就抛错，不当作「没有」 */
+    ownsAny(ids: string[]): Promise<boolean>;
+    protected holdsAny(ids: string[]): boolean;
+    private readIds;
     /** user 的会话，按更新时间倒序；lastId 之后的那一页 */
     list(user: string, limit: number, lastId?: string | null): {
         data: ConversationRecord[];

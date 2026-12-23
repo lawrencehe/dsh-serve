@@ -138,6 +138,17 @@ export class PgConversationStore extends ConversationStore {
         const { rows } = await this.pool.query(`SELECT data FROM ${FILES} WHERE user_id = $1 AND sha256 = $2 AND kind = $3 ORDER BY created_at DESC LIMIT 1`, [user, sha256, kind]);
         return rows[0] && JSON.parse(rows[0].data);
     }
+    /** 已确认是用户会话的 id。这个结论不会变，不用再查 */
+    owned = new Set();
+    /** 按主键查，所以别的容器建的也认得；删除只改状态、行还在 */
+    async ownsAny(ids) {
+        if (ids.some(id => this.owned.has(id)) || this.holdsAny(ids))
+            return true;
+        const { rows } = await this.pool.query(`SELECT id FROM ${TABLE} WHERE id = ANY($1::text[])`, [ids]);
+        for (const row of rows)
+            this.owned.add(row.id);
+        return rows.length > 0;
+    }
     async refresh(user) {
         for (const c of [...this.dirty.get(user) ?? []])
             await this.enqueue(c);

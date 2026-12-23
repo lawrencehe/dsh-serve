@@ -125,3 +125,22 @@ test('userKey：普通 id 原样；特殊字符不能跳出目录，也不会撞
   s.put(conv('e', '../../evil', 1)); await s.save('../../evil')
   assert.equal((await readdir(join(dir, 'users'))).length, 1)
 }))
+
+test('ownsAny：没读进内存的、已删除的都认得；文件读不了就报错，不当作没有', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'client-api-'))
+  try {
+    const first = new ConversationStore(dir)
+    await first.init(); await first.loadUser('u1')
+    first.put(conv('a', 'u1', 1)); first.put({ ...conv('b', 'u1', 2), status: 'deleted' }); await first.save('u1')
+    const s = new ConversationStore(dir)
+    await s.init()
+    assert.deepEqual([await s.ownsAny(['a']), await s.ownsAny(['x', 'b']), await s.ownsAny(['x']), await s.ownsAny(['toString'])], [true, true, false, false])
+    await s.loadUser('u2'); s.put(conv('new', 'u2', 3))
+    assert.equal(await s.ownsAny(['new']), true)
+    const bad = new ConversationStore(dir)
+    await writeFile(join(dir, 'users', 'broken.json'), '{')
+    await assert.rejects(bad.ownsAny(['x']))
+    await rm(join(dir, 'users', 'broken.json'))
+    assert.equal(await bad.ownsAny(['x']), false, '修好以后不用重启')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
