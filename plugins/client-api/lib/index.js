@@ -38,6 +38,7 @@ import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componen
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem } from "./files.js";
 import { PgConversationStore, pgFromEnv } from "./pg-store.js";
 import { ConversationStore, userKey } from "./store.js";
+import { installDebugParams } from "./debug-params.js";
 import { guardWorkbench } from "./workbench-readonly.js";
 export * from "./protocol.js";
 export { ConversationStore, userKey } from "./store.js";
@@ -70,6 +71,17 @@ export const Config = z.object({
     fileUrlSeconds: z.natural().min(60).default(24 * 3600).description('附件地址的有效期；历史消息每次读取都重新生成'),
     clientSessionsReadonly: z.boolean().default(true)
         .description('工作台上只能查看经本接口建的用户会话，不能发消息、停止、改名、归档等；分叉出来的新会话不受限'),
+    debugParams: z.object({
+        enabled: z.boolean().default(false).description('允许研发在工作台上给自己的会话指定请求参数'),
+        users: z.array(z.string()).default([]).description('user_id 能选的用户，只放测试账号；没列的拒绝，除非开了 anyUser'),
+        anyUser: z.boolean().default(false).description('user_id 可以填任何用户。登录了工作台的人都能以任意用户的身份查数、办事，慎开'),
+        fields: z.array(z.object({
+            key: z.string().required(),
+            label: z.string(),
+            options: z.array(z.object({ value: z.string().required(), label: z.string() })).default([]),
+        })).default([]).description('表单里的字段；要让模型看到，还得在 contextKeys 里'),
+        allowCustom: z.boolean().default(false).description('表单里可以再加任意名字的参数'),
+    }).description('调试参数，默认关闭'),
 });
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 function sendJson(res, status, body) {
@@ -178,10 +190,29 @@ export function apply(ctx, config) {
     const busy = new Set();
     /** 会话 id → 正在回答的那一轮；只在内存里，不落盘、不进会话日志。同一会话同时只有一轮（见 busy） */
     const answering = new Map();
+    const debug = config.debugParams.enabled
+        ? installDebugParams(ctx, {
+            dir: join(dataDir, 'debug-params'), config: config.debugParams, contextKeys: config.contextKeys,
+            isClientSession: async (id) => {
+                if (busy.has(id) || live.has(id))
+                    return true;
+                await ensureReady();
+                return store.ownsAny([id]);
+            },
+        })
+        : undefined;
     ctx.provide('dshServeTurnUser', {
         getUser(sessionId) {
             const turn = answering.get(sessionId);
-            return turn && !turn.stopped ? turn.user : undefined;
+            if (turn)
+                return turn.stopped ? undefined : turn.user;
+            return debug?.active(sessionId)?.user;
+        },
+        getInputs(sessionId) {
+            const turn = answering.get(sessionId);
+            if (turn)
+                return turn.stopped ? undefined : turn.inputs;
+            return debug?.active(sessionId)?.inputs;
         },
     });
     // busy / live：正在建、还没存进归属记录的会话也算
@@ -466,7 +497,7 @@ export function apply(ctx, config) {
                 store.put(conv);
                 await store.save(user, conv);
             }
-            const turn = { agent, user, stopped: false };
+            const turn = { agent, user, inputs, stopped: false };
             running.set(r.taskId, turn);
             if (streaming) {
                 res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });

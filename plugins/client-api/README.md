@@ -119,9 +119,32 @@ async execute(args, exec) {
 ```
 
 - **每次执行工具时现取**，不要在插件启动时取、不要缓存。用 `ctx.get(…)?.`，不要写进 `inject`，没装 client-api 时插件也能加载。
-- **取不到就拒绝**，不要退回固定账号。只在一轮回答进行中有值：已结束、已停止、网页工作台里的对话、子 agent 的会话、定时任务都返回 `undefined`。
+- **取不到就拒绝**，不要退回固定账号。只在一轮回答进行中有值：已结束、已停止、网页工作台里的普通对话、子 agent 的会话、定时任务都返回 `undefined`。工作台上设了调试参数的会话例外，见下节。
 - 返回的是网关给的原文。去前缀、换成业务系统的账号由业务插件自己做；认不出的格式（如演示账号）也要拒绝。
-- 与 `inputs` 里的 `user_id` 无关，那个字段只是给模型看的文字。
+- 正式请求的身份与 `inputs` 里的 `user_id` 无关，那个字段只是给模型看的文字。
+- 机型、语种这类参数用 `getInputs(exec.agent.id)` 按字段取（0.13.0 起），返回这一轮的 `inputs`，没有时是 `undefined`。值没有校验过，用之前自己检查；**不要拿它里面的 `user_id` 当身份**。
+
+## 调试参数（0.13.0 起，默认关闭）
+
+发布前，研发在工作台上给自己的会话指定请求参数，效果和客户端带着同样的 `inputs` 进来一样：模型看到同样的「请求上下文」，业务插件用 `getUser` / `getInputs` 取到同样的值。对所有 agent 都可用，不限某个业务。界面在 [`component-debug`](../component-debug/README.md)。
+
+```yaml
+debugParams:
+  enabled: true
+  users: ["10001"]        # user_id 的可选项；anyUser: true 时改为随便填
+  anyUser: false
+  allowCustom: true       # 表单里可以再加任意名字的参数
+  fields:
+    - {key: user_id, label: 用户}
+    - {key: language, label: 语种, options: [{value: zh, label: 中文}, {value: en, label: 英文}]}
+```
+
+- **首条消息发出后锁定**，要改就新建会话。会话标题自动起成「调试：问题开头」。
+- `user_id` 决定 `getUser` 返回谁。**开了 `anyUser`，登录了工作台的人都能以任意用户的身份查数、办事**，只在工作台账号都可信时开。从名单里去掉（或关掉 `anyUser`）并重启后，旧会话也不再有身份。
+- 不在 `contextKeys` 里的字段只有插件读得到，模型看不到；界面上会标出来，启动时也记一条告警。
+- 用户会话设不了（403）；没登录工作台的调不了，带接口 key 也不行。每次保存记一条日志：会话、工作台账号、`user_id`。
+- 参数存在 `{dataDir}/debug-params/`，一个会话一个文件。多实例时别的实例看不到，在那里打开就没有身份（插件会拒绝，不会认错人）。分叉出来的会话不带参数。
+- 接口 `/dsh-serve/debug-params`：`GET` 取清单，`GET ?sessionId=` 取某个会话的，`POST {sessionId, inputs}` 保存。
 
 ## 用户工作区与会话文件（0.5.0 起）
 
@@ -176,6 +199,7 @@ async execute(args, exec) {
 | `maxConcurrentTurns` | `50` | 同时进行的回答数上限，超过时返回 `429 too_many_requests`（Dify 同名错误码），提示稍后再试，不留下空会话。`0` 不限 |
 | `legacyComponentChannels` | `[]` | 保持旧格式（组件以 `<COMPONENT>` 原文留在正文里）的渠道，取 `inputs.channel` 的值；只作临时回退 |
 | `clientSessionsReadonly` | `true` | 工作台上只能查看用户会话；关掉后恢复成能改（要重启） |
+| `debugParams` | 关闭 | 工作台上的调试参数，见上文 |
 
 ## 附件
 

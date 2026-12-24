@@ -50,6 +50,7 @@ import {
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem, type Attachments, type StoredFile } from './files.ts'
 import { PgConversationStore, pgFromEnv } from './pg-store.ts'
 import { ConversationStore, userKey, type ConversationRecord, type MessageRecord } from './store.ts'
+import { installDebugParams, type DebugParamsConfig } from './debug-params.ts'
 import { guardWorkbench } from './workbench-readonly.ts'
 
 export * from './protocol.ts'
@@ -63,6 +64,8 @@ export interface TurnUserService {
    * 没有正在进行的网关请求（已结束、已停止、网页工作台里的对话、子 agent 的会话）时返回 undefined，调用方必须拒绝，不能退回固定账号。
    */
   getUser(sessionId: string): string | undefined
+  /** 这一轮的 inputs（机型、语种等）。来自网关请求，或研发在工作台上设的调试参数；没有时返回 undefined */
+  getInputs(sessionId: string): Readonly<Record<string, unknown>> | undefined
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -98,6 +101,7 @@ export interface Config {
   maxConcurrentUploads: number
   fileUrlSeconds: number
   clientSessionsReadonly: boolean
+  debugParams: DebugParamsConfig
 }
 
 export const DEFAULT_CONTEXT_KEYS = ['scene', 'channel', 'user_id', 'role_id', 'reference_time', 'language']
@@ -127,6 +131,17 @@ export const Config: z<Config> = z.object({
   fileUrlSeconds: z.natural().min(60).default(24 * 3600).description('附件地址的有效期；历史消息每次读取都重新生成'),
   clientSessionsReadonly: z.boolean().default(true)
     .description('工作台上只能查看经本接口建的用户会话，不能发消息、停止、改名、归档等；分叉出来的新会话不受限'),
+  debugParams: z.object({
+    enabled: z.boolean().default(false).description('允许研发在工作台上给自己的会话指定请求参数'),
+    users: z.array(z.string()).default([]).description('user_id 能选的用户，只放测试账号；没列的拒绝，除非开了 anyUser'),
+    anyUser: z.boolean().default(false).description('user_id 可以填任何用户。登录了工作台的人都能以任意用户的身份查数、办事，慎开'),
+    fields: z.array(z.object({
+      key: z.string().required(),
+      label: z.string(),
+      options: z.array(z.object({ value: z.string().required(), label: z.string() })).default([]),
+    })).default([]).description('表单里的字段；要让模型看到，还得在 contextKeys 里'),
+    allowCustom: z.boolean().default(false).description('表单里可以再加任意名字的参数'),
+  }).description('调试参数，默认关闭'),
 })
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000)
@@ -175,6 +190,7 @@ const attachmentBlock = (f: StoredFile) => f.kind === 'image'
 interface RunningTurn {
   agent: Agent
   user: string
+  inputs: Record<string, unknown>
   stopped: boolean
 }
 
@@ -253,10 +269,26 @@ export function apply(ctx: Context, config: Config): void {
   const busy = new Set<string>()
   /** 会话 id → 正在回答的那一轮；只在内存里，不落盘、不进会话日志。同一会话同时只有一轮（见 busy） */
   const answering = new Map<string, RunningTurn>()
+  const debug = config.debugParams.enabled
+    ? installDebugParams(ctx, {
+      dir: join(dataDir, 'debug-params'), config: config.debugParams, contextKeys: config.contextKeys,
+      isClientSession: async (id) => {
+        if (busy.has(id) || live.has(id)) return true
+        await ensureReady()
+        return store.ownsAny([id])
+      },
+    })
+    : undefined
   ctx.provide('dshServeTurnUser', {
     getUser(sessionId) {
       const turn = answering.get(sessionId)
-      return turn && !turn.stopped ? turn.user : undefined
+      if (turn) return turn.stopped ? undefined : turn.user
+      return debug?.active(sessionId)?.user
+    },
+    getInputs(sessionId) {
+      const turn = answering.get(sessionId)
+      if (turn) return turn.stopped ? undefined : turn.inputs
+      return debug?.active(sessionId)?.inputs
     },
   })
   // busy / live：正在建、还没存进归属记录的会话也算
@@ -498,7 +530,7 @@ export function apply(ctx: Context, config: Config): void {
     try {
       const agent = await agentForTurn(conversationId, isNew, user)
       if (isNew) { store.put(conv); await store.save(user, conv) }
-      const turn: RunningTurn = { agent, user, stopped: false }
+      const turn: RunningTurn = { agent, user, inputs, stopped: false }
       running.set(r.taskId, turn)
       if (streaming) {
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' })

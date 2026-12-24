@@ -20,6 +20,7 @@ const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () =
  *   含「慢答」       先答一句，再每 50 ms 一片，共约 10 秒（测停止、并发）
  *   含「发组件」     正文里夹一个 <COMPONENT>…</COMPONENT>，标签故意切在两片之间
  *   含「看上下文」   报出第一条提问里请求上下文的字段名
+ *   含「看取值」     报出第一条提问里请求上下文的「字段=取值」
  *   含「看附件」     报出最后一条提问里图片块的个数
  *   含「查身份」     先调用工具 whoami（fixtures/turn-user），再原样报出工具结果
  *   含「报用量」     结尾带一帧用量：输入 1200（其中缓存命中 1000）、输出 30、合计 1230
@@ -57,6 +58,7 @@ export async function startModel() {
       if (last.includes('慢答')) { state.slowStarted += 1; for (let i = 0; i < 200 && !res.destroyed; i += 1) { frame({ content: '慢' + i + ' ' }); await sleep(50) } }
       if (last.includes('发组件')) { frame({ content: '前文<COMPONENT>{"scene":"ask","type":"card",' }); frame({ content: '"data":{"a":1}}</COMPONENT>后文' }) }
       if (last.includes('看上下文')) frame({ content: '上下文字段[' + [...text(users[0] ?? {}).matchAll(/^([a-z_]+): /gm)].map((m) => m[1]).join(',') + ']' })
+      if (last.includes('看取值')) frame({ content: '上下文取值[' + [...text(users[0] ?? {}).matchAll(/^([a-z_]+): (.*)$/gm)].map((m) => m[1] + '=' + m[2]).join(',') + ']' })
       if (last.includes('看附件')) { const parts = Array.isArray(lastMsg.content) ? lastMsg.content : []; frame({ content: '图片' + parts.filter((p) => p.type === 'image_url').length + '个' }) }
       frame({}, 'stop')
       if (last.includes('报用量')) res.write('data: ' + JSON.stringify({ id: 'm', object: 'chat.completion.chunk', created: 1, model: 'mock', choices: [], usage: { prompt_tokens: 1200, completion_tokens: 30, total_tokens: 1230, prompt_tokens_details: { cached_tokens: 1000 } } }) + '\n\n')

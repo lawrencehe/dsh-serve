@@ -1,9 +1,9 @@
 {
   "name": "@dsh-serve/dsh-plugin-component-debug",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "联调用：把业务插件发的 dsh-serve/component 组件事件显示在 dsh 网页端对话里",
+  "description": "联调用：把业务插件发的 dsh-serve/component 组件事件显示在 dsh 网页端对话里，并提供调试参数的填写界面",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {

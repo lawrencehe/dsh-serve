@@ -1,6 +1,7 @@
 import { type Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type ComponentPayload } from './protocol.ts';
+import { type DebugParamsConfig } from './debug-params.ts';
 export * from './protocol.ts';
 export { ConversationStore, userKey } from './store.ts';
 export type { ConversationRecord, MessageRecord } from './store.ts';
@@ -11,6 +12,8 @@ export interface TurnUserService {
      * 没有正在进行的网关请求（已结束、已停止、网页工作台里的对话、子 agent 的会话）时返回 undefined，调用方必须拒绝，不能退回固定账号。
      */
     getUser(sessionId: string): string | undefined;
+    /** 这一轮的 inputs（机型、语种等）。来自网关请求，或研发在工作台上设的调试参数；没有时返回 undefined */
+    getInputs(sessionId: string): Readonly<Record<string, unknown>> | undefined;
 }
 declare module '@deepseek-ai/cordis' {
     interface Context {
@@ -43,6 +46,7 @@ export interface Config {
     maxConcurrentUploads: number;
     fileUrlSeconds: number;
     clientSessionsReadonly: boolean;
+    debugParams: DebugParamsConfig;
 }
 export declare const DEFAULT_CONTEXT_KEYS: string[];
 export declare const Config: z<Config>;

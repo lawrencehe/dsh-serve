@@ -1,4 +1,5 @@
-/** 浏览器端的组件记录、原始数据和可选图表预览。 */
+/** 浏览器端的组件记录、原始数据、可选图表预览和调试参数界面。 */
+import { createDebugParams } from './debug-params.ts'
 import { RECORD_TYPE, type ComponentRecord } from './record.ts'
 import { matchTips, previewOption, summaryOf, tipOf, updateTips, type Tip, type TipsState } from './view.ts'
 
@@ -46,7 +47,7 @@ type BrowserContext = {
   uiConversation: { events: { register(definition: object): () => void } }
   slots: {
     inject(name: string, register: () => () => void): () => void
-    register<P>(options: { name: string; key: string }, component: (props: P) => unknown): () => void
+    register<P>(options: { name: string; key?: string; id?: string; order?: number }, component: (props: P) => unknown): () => void
   }
 }
 type React = {
@@ -101,7 +102,9 @@ const { __ModuleLoader__: loader } = window as typeof window & {
 loader.load({
   id: PACKAGE,
   factory(require) {
-    const { createElement: h, useEffect, useRef, useState, useSyncExternalStore } = require('react')
+    const react = require('react')
+    const { createElement: h, useEffect, useRef, useState, useSyncExternalStore } = react
+    const debugParams = createDebugParams(react as Parameters<typeof createDebugParams>[0])
 
     function PreviewSettings() {
       const chartEnabled = useSyncExternalStore(charts.subscribe, charts.read)
@@ -183,6 +186,8 @@ loader.load({
         ctx.uiConversation.events.register(tipsDefinition)
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: KIND }, ComponentRow))
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: TIPS_KIND }, TipsRows))
+        ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({ name: 'conversation.hero.options', id: 'dsh-serve-debug-params', order: 100 }, debugParams.HeroOption))
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({ name: 'conversation.input.dock', id: 'dsh-serve-debug-params', order: 100 }, debugParams.Dock))
         ctx.slots.inject(CONFIG_SLOT, () => ctx.slots.register({ name: CONFIG_SLOT, key: PACKAGE }, PreviewSettings))
       },
     }
