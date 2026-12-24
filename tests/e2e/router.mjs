@@ -494,11 +494,15 @@ try {
 
   section('R14 容量预警和满了照分')
   const loads = (await route(['list'])).json.instances
-  for (const l of loads) await route(['capacity', l.instance, String(l.active + 5)])
+  // 新用户按人数最少分，不看容量：两个实例容量要相同、空位刚好填完，否则起始人数不齐时会一个超员、另一个还有空位
+  const open14 = loads.filter((l) => l.state === 'open'), active14 = open14.reduce((s, l) => s + l.active, 0)
+  const each14 = Math.max(Math.ceil((active14 + 10) / open14.length), ...open14.map((l) => l.active))
+  const free14 = each14 * open14.length - active14
+  for (const l of open14) await route(['capacity', l.instance, String(each14)])
   const status0 = (await route(['list'])).json.status
   const lowBefore = r1.events('capacity_low').length
   const fill14 = []
-  for (let i = 0; i < 10; i += 1) fill14.push(await call(r1, 'GET', '/v1/conversations?user=cap-' + i, { user: 'cap-' + i }))
+  for (let i = 0; i < free14; i += 1) fill14.push(await call(r1, 'GET', '/v1/conversations?user=cap-' + i, { user: 'cap-' + i }))
   await sleep(300)
   check('R14 剩余名额低于 20% 时预警', r1.events('capacity_low').length > lowBefore, `开始时容量 ${status0.capacity}、剩余 ${status0.remaining}；预警 ${JSON.stringify(r1.events('capacity_low').at(-1) ?? {})}`)
   const over = await call(r1, 'GET', '/v1/conversations?user=cap-over', { user: 'cap-over' })
