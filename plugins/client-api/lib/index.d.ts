@@ -47,6 +47,7 @@ export interface Config {
     fileUrlSeconds: number;
     clientSessionsReadonly: boolean;
     debugParams: DebugParamsConfig;
+    gzipRequestUrls: string[];
 }
 export declare const DEFAULT_CONTEXT_KEYS: string[];
 export declare const Config: z<Config>;

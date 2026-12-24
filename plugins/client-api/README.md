@@ -200,6 +200,21 @@ debugParams:
 | `legacyComponentChannels` | `[]` | 保持旧格式（组件以 `<COMPONENT>` 原文留在正文里）的渠道，取 `inputs.channel` 的值；只作临时回退 |
 | `clientSessionsReadonly` | `true` | 工作台上只能查看用户会话；关掉后恢复成能改（要重启） |
 | `debugParams` | 关闭 | 工作台上的调试参数，见上文 |
+| `gzipRequestUrls` | `[]` | 发往这些地址及其下级路径的请求，JSON 正文用 gzip 压缩（0.14.0 起），见下文 |
+
+## 模型请求正文 gzip（0.14.0 起，可选，默认不开）
+
+模型接口前面有 Web 应用防火墙、把正常提示词误判成注入而返回 403 时用。**对端必须支持 `Content-Encoding: gzip` 的请求**，否则打开后请求全部失败。填模型提供商的 `baseURL`：
+
+```yaml
+- id: dsh-serve-client-api
+  config:
+    gzipRequestUrls: ['https://llm.example.com/openai/v1']   # config 是整个替换，其余配置要一起写上
+```
+
+关闭：改回 `[]` 并重启。原理、适用范围和局限见仓库 `docs/DSH-Serve.md` 第六节。
+
+代码在 `src/gzip-request.ts`，**打开后所有发往该地址的模型请求都经过它**：改之前先补题目，改完跑 `tests/gzip-request.test.ts`、`tests/e2e/gzip-request.mjs` 和 `tests/e2e/metrics.mjs`。
 
 ## 附件
 
