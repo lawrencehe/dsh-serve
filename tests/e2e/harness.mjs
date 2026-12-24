@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import { gunzipSync } from 'node:zlib'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -27,12 +28,14 @@ const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () =
  *   含「欠费」       不答，直接返回 400 和欠费报错（供应商账号欠费时的样子）
  */
 export async function startModel() {
-  const state = { slowStarted: 0, requests: 0 }
+  const state = { slowStarted: 0, requests: 0, log: [] }   // log：收到的每次请求 {raw 网线上的字节, encoding 压缩方式, body, closed 没答完就被断开}
   const server = http.createServer((req, res) => {
     const chunks = []
     req.on('data', (c) => chunks.push(c)); req.on('end', async () => {
       state.requests += 1
-      const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+      const raw = Buffer.concat(chunks), encoding = req.headers['content-encoding']
+      const body = JSON.parse((encoding === 'gzip' ? gunzipSync(raw) : raw).toString() || '{}')
+      const seen = { raw, encoding, body, closed: false }; state.log.push(seen); res.on('close', () => { seen.closed = !res.writableFinished })
       const text = (m) => typeof m.content === 'string' ? m.content : (m.content ?? []).map((p) => p.text ?? '').join('\n')
       const users = (body.messages ?? []).filter((m) => m.role === 'user')
       const asks = users.flatMap((m) => text(m).match(/第\d+问/g) ?? [])
