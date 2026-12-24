@@ -1,6 +1,6 @@
 {
   "name": "@dsh-serve/dsh-plugin-client-api",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "DSH 插件：客户端接入层（对话、会话、消息、组件事件接口，报文格式沿用 Dify Service API），Java 网关不改代码即可接 dsh",
   "type": "module",
   "main": "lib/index.js",

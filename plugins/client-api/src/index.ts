@@ -52,6 +52,7 @@ import { PgConversationStore, pgFromEnv } from './pg-store.ts'
 import { ConversationStore, userKey, type ConversationRecord, type MessageRecord } from './store.ts'
 import { installDebugParams, type DebugParamsConfig } from './debug-params.ts'
 import { guardWorkbench } from './workbench-readonly.ts'
+import { installAsciiRequest } from './ascii-request.ts'
 
 export * from './protocol.ts'
 export { ConversationStore, userKey } from './store.ts'
@@ -102,6 +103,7 @@ export interface Config {
   fileUrlSeconds: number
   clientSessionsReadonly: boolean
   debugParams: DebugParamsConfig
+  asciiRequestUrls: string[]
 }
 
 export const DEFAULT_CONTEXT_KEYS = ['scene', 'channel', 'user_id', 'role_id', 'reference_time', 'language']
@@ -142,6 +144,8 @@ export const Config: z<Config> = z.object({
     })).default([]).description('表单里的字段；要让模型看到，还得在 contextKeys 里'),
     allowCustom: z.boolean().default(false).description('表单里可以再加任意名字的参数'),
   }).description('调试参数，默认关闭'),
+  asciiRequestUrls: z.array(z.string()).default([])
+    .description('发往这些地址（及其下级路径）的请求，把 JSON 正文里的中文等字符转义成纯 ASCII，内容不变。模型接口前的防火墙把正常提示词误判成注入时填'),
 })
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000)
@@ -242,6 +246,8 @@ function trackResumed(ctx: Context): void {
 
 export function apply(ctx: Context, config: Config): void {
   trackResumed(ctx)
+  // 地址写错只让这一项不生效，不能连累整个接入层
+  try { installAsciiRequest(ctx, config.asciiRequestUrls) } catch (error) { ctx.logger.error('client-api: asciiRequestUrls 没生效：%s', errText(error)) }
   const dataDir = config.dataDir || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'client-api')
   // 存哪里由环境变量定，不放配置：部署方覆盖 config 时是整个替换，漏写一项就会悄悄退回文件
   const pgOptions = pgFromEnv(process.env)

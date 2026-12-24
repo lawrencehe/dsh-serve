@@ -200,6 +200,21 @@ debugParams:
 | `legacyComponentChannels` | `[]` | 保持旧格式（组件以 `<COMPONENT>` 原文留在正文里）的渠道，取 `inputs.channel` 的值；只作临时回退 |
 | `clientSessionsReadonly` | `true` | 工作台上只能查看用户会话；关掉后恢复成能改（要重启） |
 | `debugParams` | 关闭 | 工作台上的调试参数，见上文 |
+| `asciiRequestUrls` | `[]` | 发往这些地址及其下级路径的请求，JSON 正文转成纯 ASCII（0.14.0 起），见下文 |
+
+## 模型请求转成纯 ASCII（0.14.0 起，默认不开）
+
+模型接口前面有 Web 应用防火墙、把正常提示词误判成注入而返回 403 时用。填模型提供商的 `baseURL`：
+
+```yaml
+- id: dsh-serve-client-api
+  config:
+    asciiRequestUrls: ['https://llm.example.com/openai/v1']   # config 是整个替换，其余配置要一起写上
+```
+
+中文等字符写成 JSON 的 `\uXXXX` 转义，对端解析结果不变、不用配合改。原理、适用范围和局限见仓库 `docs/DSH-Serve.md` 第六节。
+
+代码在 `src/ascii-request.ts`，**所有模型请求都经过它**：改之前先补题目，改完跑 `tests/ascii-request.test.ts`、`tests/e2e/ascii-request.mjs` 和 `tests/e2e/metrics.mjs`。
 
 ## 附件
 
