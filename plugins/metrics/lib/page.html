@@ -22,6 +22,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;overflow:aut
 .hide{display:none}.scroll{overflow-x:auto}
 </style></head><body>
 <header><h1>DSH 监控</h1>
+<label id="instbox" class="hide">实例 <select id="inst"></select></label>
 <span id="tabs"><button data-tab="perf" class="on">性能</button> <button data-tab="func">功能</button> <button data-tab="sess">按会话查</button></span>
 <select id="range"><option value="900000">15 分钟</option><option value="3600000" selected>1 小时</option><option value="21600000">6 小时</option><option value="86400000">24 小时</option><option value="604800000">7 天</option><option value="2592000000">30 天</option></select>
 <button id="reload">刷新</button><label><input type="checkbox" id="auto" checked> 每分钟自动刷新</label><span class="dim" id="status"></span></header>
@@ -76,5 +77,12 @@ function show(tab){for(const s of ['perf','func','sess'])$(s).classList.toggle('
 $('tabs').onclick=(e)=>{if(e.target.dataset.tab)show(e.target.dataset.tab)}
 document.body.addEventListener('click',(e)=>{const a=e.target.closest('a');if(!a)return;if(a.dataset.sid)session(a.dataset.sid);else if(a.dataset.ev)event(a.dataset.ev)})
 $('find').onclick=()=>{const v=$('sid').value.trim();if(v)session(v)};$('reload').onclick=load;$('range').onchange=load
+// 实例下拉框：清单由前面的登录代理给（/_instances）。没有代理或没配清单时取不到，就不显示，只看当前实例
+async function instances(){try{const r=await fetch('/_instances');if(!r.ok)return;const d=await r.json();if(!Array.isArray(d.instances)||!d.instances.length)return
+const m=/^\/_instances\/([^/]+)(\/.*)$/.exec(base),cur=m?m[1]:d.default,path=m?m[2]:base,sel=$('inst')
+sel.replaceChildren(...d.instances.map((i)=>{const o=document.createElement('option');o.value=i.name;o.textContent=i.name+(i.ok?'':'（不可用）');o.disabled=!i.ok&&i.name!==cur;o.selected=i.name===cur;return o}))
+if(!d.instances.some((i)=>i.name===cur))sel.selectedIndex=-1
+sel.onchange=()=>{location.href='/_instances/'+encodeURIComponent(sel.value)+path+'/'};$('instbox').classList.remove('hide')}catch{/* 单独使用插件时没有这个接口 */}}
+instances()
 setInterval(()=>{if($('auto').checked&&!document.hidden)load()},60000);load()
 </script></body></html>

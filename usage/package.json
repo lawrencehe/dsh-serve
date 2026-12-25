@@ -1,0 +1,32 @@
+{
+  "name": "@dsh-serve/usage",
+  "version": "0.1.0",
+  "description": "DSH Serve 用户经营数据：从会话库和监控流水提炼日活、会话数、提问数等，存进 PG，附看板页（独立服务，不是 dsh 插件）",
+  "type": "module",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "lib/server.js",
+  "files": [
+    "lib",
+    "page.html"
+  ],
+  "scripts": {
+    "build": "rm -rf lib && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test && npm run build && git diff --exit-code -- lib",
+    "start": "node lib/server.js",
+    "recalc": "node lib/recalc.js"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "typescript": "^5.9.0"
+  }
+}
