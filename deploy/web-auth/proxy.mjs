@@ -144,6 +144,39 @@ function upstreamHeaders(req, user) {
   h['x-forwarded-for'] = (xff ? xff + ', ' : '') + (req.socket.remoteAddress ?? '')
   return h
 }
+// ---------- 按路径转到别的上游（都可不配） ----------
+// /_instances                         实例清单和各实例通不通，给监控页的下拉框用
+// /_instances/<实例>/ops-monitor/…    去掉前缀转给该实例。只认清单里的实例、只放行 INSTANCE_PATHS，不能借它打开别的实例的工作台
+// USAGE_PREFIX（默认 /usage）          转给经营数据统计服务
+const INSTANCES = (process.env.INSTANCES ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+const INSTANCE_HOST = process.env.INSTANCE_HOST ?? ''          // 如 {instance}.dsh-headless.<命名空间>.svc.cluster.local，端口同 UPSTREAM_PORT
+const INSTANCE_PATHS = (process.env.INSTANCE_PATHS || '/ops-monitor').split(',').map((s) => s.trim()).filter(Boolean)
+const USAGE_PREFIX = process.env.USAGE_PREFIX || '/usage'
+const USAGE_UPSTREAM = process.env.USAGE_UPSTREAM ?? ''        // host:port，空 = 没装
+if (INSTANCES.some((n) => !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(n)) || (INSTANCES.length && !INSTANCE_HOST.includes('{instance}'))) { console.error('INSTANCES 要是 Pod 名，INSTANCE_HOST 里要有 {instance}'); process.exit(1) }
+if (USAGE_UPSTREAM && !/^[^:/]+:\d+$/.test(USAGE_UPSTREAM)) { console.error('USAGE_UPSTREAM 应为 host:port'); process.exit(1) }
+const under = (path, prefix) => path === prefix || path.startsWith(prefix + '/')
+const instanceHost = (name) => INSTANCE_HOST.replaceAll('{instance}', name)
+/** 返回 { host, port, path }；undefined = 不该放行（404） */
+function pickUpstream(url) {
+  const at = url.indexOf('?'), path = at < 0 ? url : url.slice(0, at), query = at < 0 ? '' : url.slice(at)
+  if (USAGE_UPSTREAM && under(path, USAGE_PREFIX)) { const [host, port] = USAGE_UPSTREAM.split(':'); return { host, port: Number(port), path: url, special: true } }
+  if (!under(path, '/_instances')) return { host: UP_HOST, port: UP_PORT, path: url }
+  // 编码、.. 、反斜杠、连续斜杠一律不认：上游解码后可能落到别的路径
+  if (/[%\\]|\/\/|\/\.{1,2}(\/|$)/.test(path)) return
+  const m = /^\/_instances\/([^/]+)(\/.*)$/.exec(path)
+  if (!m || !INSTANCES.includes(m[1]) || !INSTANCE_PATHS.some((p) => under(m[2], p))) return
+  return { host: instanceHost(m[1]), port: UP_PORT, path: m[2] + query, special: true }
+}
+/** 实例的监控页打得开才算通 */
+const probe = (name) => new Promise((resolve) => {
+  const r = http.request({ host: instanceHost(name), port: UP_PORT, path: INSTANCE_PATHS[0] + '/', headers: { 'x-dsh-serve-proxy-auth': PROXY_KEY }, timeout: 2000 }, (res) => { res.resume(); resolve(res.statusCode === 200) })
+  r.on('timeout', () => r.destroy()); r.on('error', () => resolve(false)); r.end()
+})
+const listInstances = async () => ({
+  default: INSTANCES.find((n) => instanceHost(n) === UP_HOST) ?? null,
+  instances: await Promise.all(INSTANCES.map(async (name) => ({ name, ok: await probe(name) }))),
+})
 const blocked = (url) => { const p = url.split('?')[0]; return BLOCKED.some(b => p === b || (b.endsWith('/') && p.startsWith(b))) }
 
 const server = http.createServer(async (req, res) => {
@@ -182,7 +215,13 @@ const server = http.createServer(async (req, res) => {
     if (wantsHtml) { res.writeHead(302, { location: '/_auth/login?next=' + encodeURIComponent(safeNext(url)), 'cache-control': 'no-store' }); res.end(); return }
     res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' }); res.end('login required'); return
   }
-  const up = http.request({ host: UP_HOST, port: UP_PORT, method: req.method, path: url, headers: upstreamHeaders(req, user) }, (ur) => {
+  if (INSTANCES.length && path === '/_instances' && req.method === 'GET') {
+    const body = JSON.stringify(await listInstances())
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(body); return
+  }
+  const to = pickUpstream(url)
+  if (!to || (to.special && !['GET', 'HEAD'].includes(req.method))) { res.writeHead(to ? 405 : 404, { 'content-type': 'text/plain; charset=utf-8' }); res.end(to ? 'method not allowed' : 'not found'); return }
+  const up = http.request({ host: to.host, port: to.port, method: req.method, path: to.path, headers: upstreamHeaders(req, user) }, (ur) => {
     res.writeHead(ur.statusCode ?? 502, ur.rawHeaders.length ? ur.rawHeaders : ur.headers)
     ur.pipe(res)
   })
@@ -194,7 +233,9 @@ const server = http.createServer(async (req, res) => {
 server.on('upgrade', (req, socket, head) => {
   const url = req.url ?? '/'
   const user = sessionUser(req)
-  if (blocked(url) || !user) { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return }
+  // 只有工作台用 WebSocket，监控页和统计页都不需要
+  const to = pickUpstream(url)
+  if (blocked(url) || !user || !to || to.special) { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return }
   const h = upstreamHeaders(req, user)
   const upSock = net.connect(UP_PORT, UP_HOST, () => {
     let raw = req.method + ' ' + url + ' HTTP/1.1\r\n'

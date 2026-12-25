@@ -165,9 +165,16 @@ if (existsSync(join(routerDir, 'package.json'))) {
   run('router', 'npm', ['run', 'check'], routerDir)
 }
 
+// 8. 经营数据统计服务（usage/，独立服务）：同上
+const usageDir = join(root, 'usage')
+if (existsSync(join(usageDir, 'package.json'))) {
+  if (!existsSync(join(usageDir, 'node_modules'))) run('usage', 'npm', ['ci', '--no-audit', '--no-fund', '--ignore-scripts'], usageDir)
+  run('usage', 'npm', ['run', 'check'], usageDir)
+}
+
 if (errors.length) {
   console.error('\n检查未通过（' + errors.length + ' 项）：')
   for (const e of errors) console.error('  - ' + e)
   process.exit(1)
 }
-console.log('\n检查通过：' + dirs.length + ' 个插件（' + dirs.join('、') + '）' + (existsSync(join(routerDir, 'package.json')) ? '和路由组件' : '') + '，目标 dsh ' + dshVersion + '，安装顺序 ' + installOrder.join(' → '))
+console.log('\n检查通过：' + dirs.length + ' 个插件（' + dirs.join('、') + '）' + (existsSync(join(routerDir, 'package.json')) ? '和路由组件' : '') + (existsSync(join(usageDir, 'package.json')) ? '、经营数据统计服务' : '') + '，目标 dsh ' + dshVersion + '，安装顺序 ' + installOrder.join(' → '))

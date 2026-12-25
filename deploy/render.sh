@@ -12,7 +12,7 @@ OUT="$HERE/out"
 while [ $# -gt 0 ]; do case "$1" in --out) OUT=${2:?--out 缺目录}; shift 2 ;; *) die "不认识的参数 $1" ;; esac; done
 command -v envsubst >/dev/null || die "缺 envsubst（Debian / Ubuntu：apt install gettext-base；macOS：brew install gettext）"
 # 允许为空串的变量：值本身就是「不用这项功能」
-ALLOW_EMPTY=" DSH_SERVE_AGENT_PRESET DSH_SERVE_ROUTER_INSTANCE_URL DSH_SERVE_ROUTER_INSTANCE_URLS "
+ALLOW_EMPTY=" DSH_SERVE_AGENT_PRESET DSH_SERVE_ROUTER_INSTANCE_URL DSH_SERVE_ROUTER_INSTANCE_URLS DSH_SERVE_WEB_AUTH_INSTANCES DSH_SERVE_WEB_AUTH_USAGE_UPSTREAM DSH_SERVE_USAGE_EXCLUDE_PREFIXES "
 
 mapfile -t TPLS < <(cd "$HERE" && find . -name '*.yaml.tpl' -not -path './out/*' | sort)
 [ ${#TPLS[@]} -gt 0 ] || die "没有找到模板"

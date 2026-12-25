@@ -71,4 +71,5 @@ kubectl -n <命名空间> rollout restart deploy/<登录代理名> sts/<dsh 名>
 
 - 所有账号都是 dsh owner，dsh 分不出是谁、工作台里的会话不按人隔离：dsh 默认按单用户设计。要知道谁做了什么，看代理日志和运维日志插件 ops-log 的 `request` 记录（带登录账号）。按人隔离要么每人一个实例，要么用 dsh 的 `remote-access` 按工作区授权（没有实测过）。
 - 防伪造靠信任头的值保密：它只在代理和 dsh 容器里，集群里其他 Pod 连 dsh Service 不带它一律 401。要在网络层隔离还得开 NetworkPolicy。
+- 监控页选实例、经营看板是可选的：环境文件填 `DSH_SERVE_WEB_AUTH_INSTANCES`、`DSH_SERVE_WEB_AUTH_USAGE_UPSTREAM`，留空就没有。只放行监控页和看板，只能 GET，规则见 docs/DSH-Serve.md 第十一节；题目 `tests/e2e/web-auth.mjs`。
 - client-api 的路由前缀改了（默认 `/v1`）要同步改 `k8s.yaml.tpl` 里的 `BLOCKED_PREFIXES`。

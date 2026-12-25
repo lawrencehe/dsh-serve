@@ -94,6 +94,7 @@ deploy/router/route.sh list                       # 每个实例的状态和人�
 2. 清单模板里的副本数加一，渲染、应用，等新 Pod 就绪。数据目录由启动前步骤自动建好；插件和模型配置在 `releases/` 里，各实例共用。**在工作台网页上填的 key 不共用**：它们在各实例自己的 `.credentials.yaml` 里，新实例上没有，加实例前先改成由 Secret 统一下发的环境变量。多实例后也不要再在网页上装插件：只有当前实例会当场加载。
 3. 从路由组件的 Pod 里带 key 访问 `http://<新 Pod 名>.<dsh 名>-headless.<命名空间>.svc.cluster.local:<dsh 端口>/v1/parameters`，返回 200。
 4. `route.sh add <新 Pod 名>`：从这时起新用户会分过去，老用户不动。
+5. 环境文件的 `DSH_SERVE_WEB_AUTH_INSTANCES` 加上新 Pod 名，更新登录代理，监控页才能选到它；装了经营数据统计服务的，`usage/k8s.yaml.tpl` 的 `volumeMounts` 照着加一行，否则新实例上的提问没有耗时和 token。
 
 减一个（只能减序号最大的）：`route.sh drain` → 逐个 `route.sh move` 走上面的用户 → 副本数减一 → `route.sh remove`。NAS 上的实例目录留着，不影响别的实例。
 
@@ -142,6 +143,7 @@ deploy/router/route.sh list                       # 每个实例的状态和人�
 | `nas.yaml.tpl` | NAS 的静态 PV + PVC |
 | `ingress.yaml.tpl` | 公网入口，后端是登录代理；回滚 `kubectl delete -f deploy/out/ingress.yaml` |
 | `secrets.sh` | 建 / 更新 dsh 容器用的 Secret 和补丁 ConfigMap |
+| `usage/` | 经营数据统计服务的镜像、清单模板，见 [usage/README.md](usage/README.md)（未验证） |
 | `router/` | 用户路由组件的镜像、清单模板和路由表管理脚本 `route.sh`，见 [router/README.md](router/README.md)（渲染出的清单未验证） |
 | `plugin-release.sh` | 插件目录按版本管理：建新版本、切换、回退 |
 | `restart-dsh` | 研发在工作台终端里自己重启 dsh 的脚本，装在 NAS 的 `$DSH_HOME/bin/` |

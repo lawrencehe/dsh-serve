@@ -64,6 +64,11 @@ spec:
             - {name: LOGIN_TITLE, value: "${DSH_SERVE_WEB_AUTH_TITLE}"}
             # client-api 的路由前缀；改了插件的 routePrefix 要同步改
             - {name: BLOCKED_PREFIXES, value: "/v1/,/v1"}
+            # 监控页能选的实例（Pod 名，逗号分开）；加实例时要改。空 = 不提供选择
+            - {name: INSTANCES, value: "${DSH_SERVE_WEB_AUTH_INSTANCES}"}
+            - {name: INSTANCE_HOST, value: "{instance}.${DSH_SERVE_DEPLOY}-headless.${DSH_SERVE_NAMESPACE}.svc.cluster.local"}
+            # 经营数据统计服务 host:port，/usage 转给它；空 = 没装
+            - {name: USAGE_UPSTREAM, value: "${DSH_SERVE_WEB_AUTH_USAGE_UPSTREAM}"}
             - name: PROXY_KEY
               valueFrom: {secretKeyRef: {name: "${DSH_SERVE_WEB_AUTH_DEPLOY}", key: PROXY_KEY}}
             - name: SESSION_KEY
