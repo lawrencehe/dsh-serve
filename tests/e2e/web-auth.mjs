@@ -29,16 +29,18 @@ const statsPort = await listen(stats, '127.0.0.1')
 const salt = Buffer.from('0123456789abcdef')
 writeFileSync(join(work, 'users.json'), JSON.stringify({ ops: ['scrypt', 1024, 8, 1, salt.toString('base64url'), scryptSync('pw', salt, 64, { N: 1024, r: 8, p: 1 }).toString('base64url')].join('$') }))
 const children = []
-async function proxy(extra) {
+async function proxy(extra, tries = 3) {
   const probe = net.createServer(), p = await listen(probe, '127.0.0.1'); await new Promise((r) => probe.close(r))
   const child = spawn(process.execPath, [PROXY], { stdio: ['ignore', 'ignore', 'inherit'], env: { PATH: process.env.PATH, PORT: String(p), UPSTREAM_HOST: '127.0.0.2', UPSTREAM_PORT: String(port), USERS_FILE: join(work, 'users.json'), PROXY_KEY: KEY, SESSION_KEY: 's'.repeat(40), SESSION_DAYS: '1', LOGIN_TITLE: 'T', BLOCKED_PREFIXES: '/v1/,/v1', ...extra } })
   children.push(child)
-  // 用 http.request：fetch 会先把路径里的 .. 化简掉，测不到
+  // 用 http.request：fetch 会先把路径里的 .. 化简掉，测不到。每次新连接：连接池会把升级成 WebSocket 的旧连接再拿来用，偶发 socket hang up
   const call = (path, { method = 'GET', headers = {}, body } = {}) => new Promise((ok, no) => {
-    const r = http.request({ host: '127.0.0.1', port: p, path, method, headers }, (res) => { let t = ''; res.on('data', (d) => { t += d }); res.on('end', () => { let json; try { json = JSON.parse(t) } catch { json = undefined } ok({ status: res.statusCode, headers: res.headers, json, text: t }) }) })
+    const r = http.request({ host: '127.0.0.1', port: p, path, method, headers, agent: false }, (res) => { let t = ''; res.on('data', (d) => { t += d }); res.on('end', () => { let json; try { json = JSON.parse(t) } catch { json = undefined } ok({ status: res.statusCode, headers: res.headers, json, text: t }) }) })
     r.on('upgrade', (res, s) => { s.destroy(); ok({ status: res.statusCode, headers: res.headers }) }); r.on('error', no); r.end(body)
   })
-  for (let i = 0; i < 100; i++) { if (await call('/_auth/healthz').then((r) => r.status === 200, () => false)) break; await sleep(50) }
+  for (let i = 0; i < 100 && child.exitCode === null; i++) { if (await call('/_auth/healthz').then((r) => r.status === 200, () => false)) break; await sleep(50) }
+  // 端口是先探测再启动的，偶尔会被别的程序抢走：换一个再来
+  if (child.exitCode !== null && tries > 1) return proxy(extra, tries - 1)
   const login = await call('/_auth/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'username=ops&password=pw' })
   const cookie = String(login.headers['set-cookie']?.[0] ?? '').split(';')[0]
   return { call, login, cookie, get: (path, o = {}) => call(path, { ...o, headers: { cookie, ...o.headers } }) }
