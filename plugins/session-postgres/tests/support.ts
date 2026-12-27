@@ -31,12 +31,17 @@ export function config(schema: string, overrides: Partial<plugin.Config> = {}): 
   } as plugin.Config)
 }
 
-export async function mount(schema: string, overrides: Partial<plugin.Config> = {}): Promise<Context> {
+/** 连同提供方自己的 fiber 一起返回：上游契约要求只卸提供方、上下文还在（直接销毁根上下文不保证先后） */
+export async function mountProvider(schema: string, overrides: Partial<plugin.Config> = {}) {
   const ctx = new Context()
   await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(plugin, config(schema, overrides))
-  return ctx
+  const provider = await ctx.plugin(plugin, config(schema, overrides))
+  return { ctx, provider }
+}
+
+export async function mount(schema: string, overrides: Partial<plugin.Config> = {}): Promise<Context> {
+  return (await mountProvider(schema, overrides)).ctx
 }
 
 export function rawStore(schema: string): PgStore {

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-serve/dsh-plugin-attachment-oss",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DSH 插件：附件（对话里的图片和文件）存阿里云 OSS，本地只做缓存",
   "type": "module",
   "main": "lib/index.js",
@@ -21,7 +21,7 @@
   "private": true,
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.3.0-rc.1 <0.4.0"
+    "dsh": ">=0.4.0-rc.1 <0.5.0"
   },
   "dsh": {
     "bundle": {
@@ -38,18 +38,18 @@
     "ali-oss": "6.23.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/schemastery": "3.20.0",
-    "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-attachment-local": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.1"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/schemastery": "3.21.0",
+    "@deepseek-ai/dsh-attachment": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-attachment-local": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/schemastery": "3.20.0",
-    "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-attachment-local": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/schemastery": "3.21.0",
+    "@deepseek-ai/dsh-attachment": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-attachment-local": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
     "@types/ali-oss": "^6.16.11",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"

@@ -61,6 +61,16 @@ function on(e) {
     ws.onmessage = (m) => { got.text += m.data; resolve(got) }
     ws.onerror = (x) => reject(new Error('工作台连不上：' + x.message))
   })
+  /** 会话内容搜索（dsh 0.4 起是流式的 session/searchStream）：收到 done 帧为止，返回全部原文 */
+  self.search = (query) => new Promise((resolve, reject) => {
+    const ws = new WebSocket('ws://127.0.0.1:' + e.port + '/api/remote.mux', { headers: DEV })
+    let text = ''
+    const end = () => { clearTimeout(timer); ws.close(); resolve(text) }
+    const timer = setTimeout(end, 5000)
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'open', streamId: 'q', endpoint: 'session/searchStream', payload: { args: { request: { query } } } }))
+    ws.onmessage = (m) => { text += m.data; if (/"type":"done"|"type":"(end|error|close)"/.test(m.data)) end() }
+    ws.onerror = (x) => { clearTimeout(timer); reject(new Error('工作台连不上：' + x.message)) }
+  })
   self.workspaceOf = async (cwd) => (await self.rpc('workspace/create', { request: { path: cwd } })).value?.workspace?.workspaceId
   self.cool = (id) => until(async () => !(await self.live(id)), 15000, '会话空闲释放')
   return self
@@ -129,6 +139,7 @@ try {
     await w.rpc('commands/list', { agentId: c1.id }), await w.rpc('goals/get', { agentId: c1.id }), await w.rpc('agentPresets/composed', { agentId: c1.id }),
     await w.rpc('fileReferences/list', { agentId: c1.id, query: '' }), await w.rpc('sessionReferenceResolver/candidates', { agentId: c1.id, query: '' }),
     await w.rpc('skills/list', { request: { sessionId: c1.id } }), await w.rpc('sessionStatus/mark', { sessionId: c1.id, action: { type: 'read', throughTurn: 1 } }),
+    await w.rpc('agentPresets/label', { agentId: c1.id }),
   ]
   await sleep(2000)   // 工作台收到历史之后才在后台恢复会话
   check('W05 点开并读完页面要的内容，会话没有被恢复', view.snapshot?.type === 'snapshot' && await w.live(c1.id) === false)
@@ -136,8 +147,10 @@ try {
   check('W05 斜杠命令列表是空的，不是报错', reads[0].ok && Array.isArray(reads[0].value) && reads[0].value.length === 0, reads[0].raw)
   view.close()
 
-  const search = await w.rpc('session/search', { request: { query: '第1问' } })
-  check('W08 搜索搜得到用户会话', search.ok && JSON.stringify(search.value).includes(c1.id), search.message || search.raw.slice(0, 160))
+  let found = ''
+  // 索引在后台建，刚启动时可能还没收录
+  await until(async () => (found = await w.search('第1问')).includes(c1.id), 15000, '搜索收录').catch(() => {})
+  check('W08 搜索搜得到用户会话', found.includes(c1.id), found.slice(0, 300))
 
   section('W06 用户删掉的会话、子 agent 会话')
   const c6 = await w.ask('u6', '第1问：要删的')

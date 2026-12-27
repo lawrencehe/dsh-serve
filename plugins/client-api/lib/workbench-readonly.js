@@ -65,7 +65,7 @@ export const READONLY_MESSAGE = '这是用户的会话，工作台只能查看�
 export const UNKNOWN_MESSAGE = '暂时无法确认会话归属，请稍后再试';
 /** 对用户会话允许的方法 */
 const READS = new Set([
-    'fileReferences/list', 'goals/get', 'commands/list', 'sessionReferenceResolver/candidates', 'agentPresets/composed',
+    'fileReferences/list', 'goals/get', 'commands/list', 'sessionReferenceResolver/candidates', 'agentPresets/composed', 'agentPresets/label',
     'job/list', 'job/follow', 'messageFeedback/list', 'skills/list', 'toolResults/watch', 'terminal/list', 'terminal/watch',
     'officeKit/render', 'workspaceFiles/changes', 'workspaceFiles/list', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/search', 'workspaceFiles/stat',
     'session/attachment', 'session/events', 'session/follow', 'session/observeEvent', 'session/observeProjections', 'session/observeState',
@@ -75,7 +75,7 @@ const READS = new Set([
 ]);
 /** 这几个读方法会把会话恢复到内存里；会话不在内存时直接给空结果，不往下调 */
 const EMPTY = {
-    'fileReferences/list': [], 'sessionReferenceResolver/candidates': [], 'commands/list': [], 'agentPresets/composed': null, 'goals/get': undefined,
+    'fileReferences/list': [], 'sessionReferenceResolver/candidates': [], 'commands/list': [], 'agentPresets/composed': null, 'agentPresets/label': null, 'goals/get': undefined,
 };
 /** 归属最多查这么久，查不完按查不到处理 */
 const LOOKUP_TIMEOUT_MS = 5000;

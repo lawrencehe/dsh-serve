@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "dshServe": {
-    "dshVersion": "0.3.0-rc.1",
+    "dshVersion": "0.4.0-rc.1",
     "namePrefix": "@dsh-serve/dsh-plugin-",
     "entry": null,
     "installOrder": [

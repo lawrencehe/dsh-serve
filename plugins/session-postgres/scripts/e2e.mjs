@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 端到端验证：真实 dsh + client-api + 本插件 + 假模型 + 真 PG。不调真实模型，不碰线上。
- *   DSH_BIN=<dsh 0.3.0-rc.1> DSH_SERVE_TEST_PG_URL=postgres://… node scripts/e2e.mjs [--keep] [--bench]
+ *   DSH_BIN=<dsh 0.4.0-rc.1> DSH_SERVE_TEST_PG_URL=postgres://… node scripts/e2e.mjs [--keep] [--bench]
  *   --bench：不跑功能场景，只比较 JSONL / PG / PG 加网络延迟下的每轮耗时；跑的时候机器上别干别的
  * 库里用一个随机 schema 名的新库，跑完删掉；DSH_HOME 在临时目录。子进程只拿到列出来的环境变量。
  */

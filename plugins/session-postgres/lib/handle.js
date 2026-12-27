@@ -1,6 +1,6 @@
 /**
  * 会话句柄、实时事件缓冲和进程内的写者登记。
- * 行为照 dsh 自带 JSONL 后端的 storage.ts（dsh-v0.3.0-rc.1，MIT），去掉了文件锁和半截尾巴修复。
+ * 行为照 dsh 自带 JSONL 后端的 storage.ts（dsh-v0.4.0-rc.1，MIT），去掉了文件锁和半截尾巴修复。
  */
 import { randomUUID } from 'node:crypto';
 import { assertContiguous, materializeAppendBatch, SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionHandleClosedError, SessionOwnershipLostError, SessionPersistenceNotFoundError, SessionReadOnlyError, } from '@deepseek-ai/dsh-session-persistence';
@@ -247,6 +247,11 @@ export class Tracker {
         this.writers.set(id, null);
     }
     releaseClaim(id) { this.writers.delete(id); }
+    /** 登记了新会话、句柄还没建就失败了 */
+    releaseCreated(id) {
+        this.writers.delete(id);
+        this.pending.delete(id);
+    }
     pendingOf(id) { return this.pending.get(id); }
     pendingEntries() { return [...this.pending.entries()]; }
     writerOf(id) { return this.writers.get(id) ?? undefined; }
@@ -265,6 +270,24 @@ export class Tracker {
         this.writers.delete(handle.id);
         if (!materialized)
             this.pending.delete(handle.id);
+    }
+    /** 等这个会话在本进程的写句柄把收下的事件写完；正在关闭的等它关完 */
+    async settleWriter(id) {
+        const writer = this.writers.get(id);
+        if (!writer)
+            return;
+        if (writer.closeCompletion === undefined) {
+            try {
+                await writer.drainLive();
+                await writer.flush();
+                return;
+            }
+            catch (error) {
+                if (!(error instanceof SessionHandleClosedError))
+                    throw error;
+            }
+        }
+        await writer.closeCompletion;
     }
     async flushAll() {
         const errors = [];

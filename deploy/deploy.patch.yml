@@ -20,6 +20,15 @@
 #                                      只附在 DeepSeek 官方接口请求上，用别的提供商时本不经过，显式关掉兜底
 - id: session-telemetry-otel
   disabled: true
+# dsh 0.4 起网页端默认开产品埋点，发到同一个收集端：上报和采集两行都关
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+# dsh 0.4 起会话标题优先用上游官方的辅助模型，固定跟随会话自己的模型
+- id: auxiliary-model-session-title
+  config:
+    model: primary
 - id: session-log-deepseek
   disabled: true
 - id: deepseek-llm-api-extensions
