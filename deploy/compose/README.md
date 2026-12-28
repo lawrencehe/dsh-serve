@@ -29,12 +29,13 @@ sudo /opt/dsh-serve/install.sh user add <账号>
 | 对象存储 | 不用：附件存在 `data/instances/dsh-0/attachments` |
 | Secret | `<安装目录>/secrets.env`（权限 600），只用来替换 compose 文件里的变量，不整份注入容器 |
 | `users.sh` 写 Secret | `install.sh user …` 写 `secrets/users.json`，登录代理 15 秒内自动重读 |
-| `plugin-release.sh` 在线装插件、切版本目录 | 插件在出包时预装；`install.sh upgrade` 换版本目录，`rollback` 换回去 |
+| `plugin-release.sh` 在线装插件、切版本目录 | 插件在出包时预装；`install.sh upgrade` 换版本目录，`rollback` 换回去；平时换插件用插件离线包（工作台的 `/plugin-pack/` 页面） |
 | 用户路由组件 | 不装（只有一个实例），业务网关直连 client-api 的端口 |
 
 ## 要知道的
 
-- **升级会换掉整个插件版本目录**。模型提供商和各插件的配置（`cordis.patch.yml`）会带到新目录；**在工作台网页上装的插件不会带过去**，`upgrade` 发现这种插件会停下并列出来，`--force` 才继续。要长期保留的业务插件，出包时用 `pack.sh --extra-plugin` 预装进去。
+- **升级会换掉整个插件版本目录**。模型提供商和各插件的配置（`cordis.patch.yml`）会带到新目录；**在工作台网页上装的插件不会带过去**，`upgrade` 发现这种插件会停下并列出来，`--force` 才继续。要长期保留的业务插件，出包时用 `pack.sh --extra-plugin` 预装进去；或者升级完把插件离线包再上传安装一次。
+- **主机不能联网时，在工作台网页上装不了插件**（插件管理器每装一个都要联网核对全部依赖）。用包里预装的 `plugin-pack`：在能联网的环境把插件装好，打开那边的 `/plugin-pack/` 点「生成离线包」，再到这台主机的同一个页面上传、安装。两边的 dsh 版本要完全一致。说明见 [plugins/plugin-pack](../../plugins/plugin-pack/README.md)。
 - **浏览器地址栏里的主机名必须在可信名单里**（`DSH_SERVE_PUBLIC_HOST`，另加的写 `DSH_SERVE_EXTRA_TRUSTED_HOSTS`），否则登录后页面是 403。
 - **入口只有 HTTP 时登录不了**：登录 Cookie 默认带 `Secure`，浏览器经 HTTP 不会发它，表现是登录后又回到登录页。`env` 里把 `DSH_SERVE_WEB_AUTH_COOKIE_SECURE` 改成 `0` 再 `install.sh up`；有了 HTTPS 改回 `1`。
 - **`/tmp` 的 tmpfs 要带 `exec`**：dsh 的原生模块加载器把 `.node` 文件放到 `/tmp` 再加载，docker 的 tmpfs 默认 `noexec`，不带的话 dsh 起不来（报 `No usable native binding found`）。compose 文件里已经带上，改它时别去掉。

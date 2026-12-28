@@ -17,7 +17,8 @@
       "component-debug",
       "proxy-auth",
       "ops-log",
-      "metrics"
+      "metrics",
+      "plugin-pack"
     ]
   },
   "scripts": {

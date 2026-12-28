@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DSH 插件离线包</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--text:#1d2330;--dim:#6b7380;--red:#c62828;--orange:#d9730d;--green:#2e7d32;--blue:#2563eb}
+*{box-sizing:border-box}body{margin:0;font:13px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;gap:12px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2;flex-wrap:wrap}
+h1{font-size:15px;margin:0 8px 0 0}h2{font-size:14px;margin:0 0 6px}
+button,input{font:inherit;padding:5px 12px;border:1px solid var(--line);border-radius:6px;background:#fff;color:inherit}
+button{cursor:pointer}button.main{background:var(--blue);border-color:var(--blue);color:#fff}button.danger{background:#fff;border-color:var(--red);color:var(--red)}button:disabled{opacity:.45;cursor:not-allowed}
+main{padding:12px 16px 40px;max-width:1100px;margin:0 auto;display:grid;gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.banner{padding:8px 12px;border-radius:6px;font-weight:600}.banner.bad{background:#fdecea;color:var(--red);border:1px solid #f5c6c2}.banner.ok{background:#e6f4ea;color:var(--green);border:1px solid #b7dfc0}.banner.wait{background:#fff3e0;color:var(--orange);border:1px solid #f3d3a6}
+table{border-collapse:collapse;width:100%;margin-top:8px}th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--dim);font-weight:600;background:#fafbfc}tr:last-child td{border-bottom:0}
+td.mono,span.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;word-break:break-all}
+.tag{display:inline-block;padding:0 6px;border-radius:10px;font-size:12px;background:#eef1f5}.tag.add{background:#e6f4ea;color:var(--green)}.tag.del{background:#fdecea;color:var(--red)}.tag.chg{background:#fff3e0;color:var(--orange)}
+.dim{color:var(--dim)}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}.hide{display:none}
+progress{width:260px;height:10px}p{margin:4px 0}
+</style></head><body>
+<header><h1>DSH 插件离线包</h1><span class="dim" id="env"></span><span class="dim" id="tick"></span></header>
+<main>
+<div id="banner"></div>
+
+<section class="card"><h2>现在装着的插件</h2>
+<p class="dim">「来源」是装的时候用的地址，带提交号的会单独列出。站点自己的配置（模型、各插件的地址和密钥）不在这张表里，也不会进离线包。</p>
+<table id="plugins"></table></section>
+
+<section class="card"><h2>生成离线包</h2>
+<p class="dim">把上面这张表里的全部插件（连同它们的依赖）原样打成一个包。在能联网、已经把插件装好并验证过的环境上做。</p>
+<div class="row"><button class="main" id="export">生成离线包</button><span id="exportState"></span></div></section>
+
+<section class="card" id="installCard"><h2>上传并安装</h2>
+<p class="dim">在不能联网的环境上做：上传别处生成的离线包，校验通过后安装。安装是<b>整份替换</b>上面的插件（这里的站点配置保留），dsh 会重启约半分钟，正在生成的回答会断。</p>
+<div class="row"><input type="file" id="file" accept=".gz,.tgz,application/gzip"><button id="upload">上传并校验</button><progress id="prog" class="hide" max="100" value="0"></progress><span id="uploadState"></span></div>
+<div id="staged" class="hide"></div></section>
+
+<section class="card" id="prevCard"><h2>上一份</h2><div id="prev"></div></section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id)
+const base = location.pathname.replace(/\/+$/, '')
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const mb = (n) => n == null ? '' : (n / 1048576).toFixed(1) + ' MB'
+const when = (t) => t ? new Date(t).toLocaleString() : ''
+const HEAD = { 'x-dsh-serve-plugin-pack': '1' }
+let st = null, waitingRestart = false, uploading = false, lastExportId = null
+
+async function call(path, opts = {}) {
+  const r = await fetch(base + path, { ...opts, headers: { ...(opts.method === 'POST' ? HEAD : {}), ...(opts.headers ?? {}) } })
+  let body = null; try { body = await r.json() } catch { body = null }
+  if (!r.ok) throw Object.assign(new Error(body?.error ?? ('HTTP ' + r.status)), { status: r.status, body })
+  return body
+}
+const src = (p) => p.commit ? '<span class="mono">' + esc(p.commit.slice(0, 12)) + '</span>' : '<span class="mono dim">' + esc(p.spec.length > 70 ? '…' + p.spec.slice(-68) : p.spec) + '</span>'
+function pluginTable(list) {
+  return '<tr><th>插件</th><th>版本</th><th>来源</th></tr>' + (list.length ? list.map((p) => '<tr><td class="mono">' + esc(p.name) + '</td><td>' + esc(p.version ?? '没装上') + '</td><td>' + src(p) + '</td></tr>').join('') : '<tr><td colspan="3" class="dim">没有装插件</td></tr>')
+}
+function diffTable(now, next) {
+  const a = new Map(now.map((p) => [p.name, p])), b = new Map(next.map((p) => [p.name, p]))
+  const names = [...new Set([...a.keys(), ...b.keys()])].sort()
+  const same = (x, y) => x.version === y.version && x.commit === y.commit && (x.commit || x.spec === y.spec)
+  return '<table><tr><th>插件</th><th>现在</th><th>装上以后</th><th></th></tr>' + names.map((n) => {
+    const x = a.get(n), y = b.get(n)
+    const tag = !x ? '<span class="tag add">新增</span>' : !y ? '<span class="tag del">去掉</span>' : same(x, y) ? '<span class="dim">不变</span>' : '<span class="tag chg">更新</span>'
+    const cell = (p) => p ? esc(p.version) + ' ' + src(p) : '<span class="dim">—</span>'
+    return '<tr><td class="mono">' + esc(n) + '</td><td>' + cell(x) + '</td><td>' + cell(y) + '</td><td>' + tag + '</td></tr>'
+  }).join('') + '</table>'
+}
+function render() {
+  if (!st) return
+  $('env').textContent = '实例 ' + st.instance + ' · dsh ' + (st.dshVersion ?? '未知') + ' · Node ' + st.node + ' · ' + st.platform + '/' + st.arch
+  $('plugins').innerHTML = pluginTable(st.plugins)
+  let banner = ''
+  if (waitingRestart || st.pending) banner = '<div class="banner wait">' + (st.pending?.action === 'rollback' ? '正在退回上一份' : '正在安装') + '：dsh 重启中，这个页面会自己恢复，不用刷新。</div>'
+  else if (st.trial) banner = '<div class="banner wait">新的插件包已经换上，正在确认 dsh 正常启动（几十秒）。这段时间不要重启。</div>'
+  else if (st.last) banner = '<div class="banner ' + (st.last.ok ? 'ok' : 'bad') + '">' + esc(when(st.last.at)) + '　' + esc(st.last.message) + (st.last.pack ? '（' + esc(st.last.pack) + '）' : '') + (st.last.by ? '　操作人：' + esc(st.last.by) : '') + '</div>'
+  $('banner').innerHTML = banner
+  const ex = st.export
+  $('export').disabled = !!st.busy
+  $('exportState').innerHTML = !ex ? '' : ex.status === 'building' ? '打包中……（几十秒到几分钟，看插件多少）'
+    : ex.status === 'failed' ? '<span style="color:var(--red)">失败：' + esc(ex.error) + '</span>'
+    : '<a href="' + base + '/api/export/download?id=' + encodeURIComponent(ex.id) + '"><b>下载 ' + esc(ex.name) + '</b></a>　' + mb(ex.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(ex.sha256) + '</span>　<span class="dim">' + esc(when(ex.at)) + (ex.by ? ' ' + esc(ex.by) : '') + '</span>'
+  if (ex?.status === 'ready' && lastExportId === ex.id) { lastExportId = null; location.href = base + '/api/export/download?id=' + encodeURIComponent(ex.id) }
+  $('installCard').classList.toggle('hide', !st.installEnabled)
+  $('prevCard').classList.toggle('hide', !st.installEnabled)
+  const locked = !!st.busy || !!st.pending || waitingRestart || uploading
+  $('upload').disabled = locked
+  const sg = st.staged
+  $('staged').classList.toggle('hide', !sg)
+  if (sg) {
+    const m = sg.manifest
+    $('staged').innerHTML = '<p style="margin-top:10px"><b>已上传：' + esc(sg.name) + '</b>　' + mb(sg.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(sg.sha256) + '</span>' + (sg.shaChecked ? '（和文件名里的一致）' : '（文件名里没有校验值，请和生成那边显示的对一下）') + '</p>'
+      + '<p class="dim">生成于 ' + esc(when(m.createdAt)) + '，实例 ' + esc(m.instance) + (m.createdBy ? '，' + esc(m.createdBy) : '') + '；上传 ' + esc(when(sg.at)) + (sg.by ? '，' + esc(sg.by) : '') + '</p>'
+      + diffTable(st.plugins, m.plugins)
+      + '<div class="row"><button class="main" id="install"' + (locked ? ' disabled' : '') + '>安装（dsh 会重启）</button><button id="discard"' + (locked ? ' disabled' : '') + '>放弃这个包</button></div>'
+    $('install').onclick = () => act('install', '确认安装？\n\n会用这个包整份替换现在的插件，dsh 重启约半分钟，所有人的页面会短暂断开，正在生成的回答会断。')
+    $('discard').onclick = async () => { try { st = await call('/api/staged/discard', { method: 'POST' }); render() } catch (e) { alert(e.message) } }
+  }
+  const pv = st.previous
+  $('prev').innerHTML = pv
+    ? '<p>上一次安装之前的那一份还留着' + (pv.name ? '（' + esc(pv.name) + '）' : '（最初装的那一份）') + '，新装的有问题可以退回去。</p><div class="row"><button class="danger" id="rollback"' + (locked ? ' disabled' : '') + '>退回上一份（dsh 会重启）</button></div>'
+    : '<p class="dim">没有上一份。装过一次以后，这里可以退回安装之前的那一份。</p>'
+  if (pv) $('rollback').onclick = () => act('rollback', '确认退回上一份？\n\ndsh 重启约半分钟，所有人的页面会短暂断开。')
+}
+async function refresh() {
+  try { st = await call('/api/status'); if (waitingRestart && !st.pending) waitingRestart = false; $('tick').textContent = ''; render() }
+  catch (e) { $('tick').textContent = waitingRestart ? '（dsh 重启中……）' : '（连不上：' + e.message + '）' }
+}
+async function act(action, question) {
+  if (!confirm(question)) return
+  try { const r = await call('/api/' + action, { method: 'POST' }); st = r; waitingRestart = !!r.restarting; render(); if (!r.restarting) alert('已记下，dsh 下次重启时生效（这个环境没有开自动重启）。') }
+  catch (e) { alert(e.message) }
+}
+$('export').onclick = async () => { try { st = await call('/api/export', { method: 'POST' }); lastExportId = st.export.id; render() } catch (e) { alert(e.message) } }
+$('upload').onclick = async () => {
+  const f = $('file').files[0]
+  if (!f) return alert('先选文件')
+  uploading = true; render()
+  const prog = $('prog'), say = (t, bad) => { $('uploadState').innerHTML = bad ? '<span style="color:var(--red)">' + esc(t) + '</span>' : esc(t) }
+  prog.classList.remove('hide'); prog.value = 0
+  try {
+    const { id, chunkBytes } = await call('/api/upload/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: f.name, size: f.size }) })
+    let offset = 0, retries = 0
+    while (offset < f.size) {
+      try {
+        const r = await call('/api/upload/chunk?id=' + id + '&offset=' + offset, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f.slice(offset, offset + chunkBytes) })
+        offset = r.size; retries = 0
+      } catch (e) {
+        if (e.status === 409 && e.body?.size != null) { offset = e.body.size; continue }      // 上一片其实收到了
+        if (e.status === 404 || ++retries > 5) throw e
+        await new Promise((r) => setTimeout(r, 1000 * retries))
+      }
+      prog.value = Math.round(offset / f.size * 100); say(mb(offset) + ' / ' + mb(f.size))
+    }
+    say('校验和解包中……')
+    st = await call('/api/upload/finish?id=' + id, { method: 'POST' })
+    say('校验通过，核对下面的变化后点安装')
+  } catch (e) { say('没有通过：' + e.message, true) }
+  finally { uploading = false; prog.classList.add('hide'); render() }
+}
+refresh(); setInterval(refresh, 3000)
+</script></body></html>
