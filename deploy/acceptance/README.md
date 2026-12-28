@@ -12,6 +12,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `selftest/upload-selftest.mjs` | 数据目录属主；走真实上传接口传一张图、一个文本文件 | dsh 容器里 | 否 | 否 | 一个空白会话、两个很小的附件（按内容去重） |
 | `selftest/attachment-oss-selftest.mjs` | 附件进对象存储：dsh 标准接口和 client-api 各传一次，模型看图，清掉本机缓存后追问 | dsh 容器里 | 否 | **是**（两问，要能看图） | 两个测试会话、3 个很小的附件 |
+| `selftest/pg-selftest.sh`（题目在 `pg-selftest.mjs`） | **新平台部署好 PG 之后先跑它**，单主机和 K8S 都能用：18 题，建会话查库、改库看会话跟着变、重启后从 PG 恢复 | 单主机：主机上；K8S：运维机 | 带 `--restart` 时一次 | **是**（约 8 问） | 库里留测试会话的聊天内容行 |
 | `selftest/session-pg-selftest.mjs` | 会话确实从 PG 读：改库、造会话、删会话，看模型和网关的返回 | 运维机 | **是，一次**（约 1 分钟） | **是** | 库里留测试会话的聊天内容行 |
 | `selftest/nas-selftest.mjs` | NAS 上的文件操作：属主、chmod、硬链接、改名、fsync | 挂着 NAS 的容器里 | 否 | 否 | 无（临时目录跑完删掉） |
 | `regression/run.mjs` | 整体回归：部署、NAS、鉴权、会话 PG、多用户隔离、附件、运维日志，外加业务方的行为题 | 运维机 | 否 | **是** | 库里留聊天内容行，桶里留 1 个很小的图片 |
@@ -25,10 +26,36 @@
 | --- | --- |
 | 清单模板、换存储、升级 dsh | `upload-selftest`，再跑 `regression` |
 | `attachment-oss` / `client-api` 插件、`DSH_SERVE_ATTACHMENT_OSS_*` | `attachment-oss-selftest` |
-| `session-postgres` / `client-api` 插件、`DSH_SERVE_SESSION_PG_*` | `session-pg-selftest --restart`（挑没人用的时候） |
+| `session-postgres` / `client-api` 插件、`DSH_SERVE_SESSION_PG_*` | `pg-selftest.sh --restart`；K8S 上要连业务网关一起测，再跑 `session-pg-selftest --restart`（都挑没人用的时候） |
 | 发布了任何插件、入口 preset、提示词 | `regression` |
 | 调资源配额、client-api 的并发和空闲释放参数 | `loadtest` |
 | 换 NAS 规格或类型、改挂载结构 | `nas-selftest`、`nas-startup.sh`、`nas-e2e` |
+
+## 会话库自测 pg-selftest
+
+```bash
+sudo ./pg-selftest.sh --restart                                    # 单主机（离线包装的在 <安装目录>/app/selftest/）
+deploy/acceptance/selftest/pg-selftest.sh --k8s <命名空间> <dsh 名> --restart    # K8S，只支持 1 个副本
+```
+
+题目在 dsh 容器里跑，用容器自己的环境变量连库，主机上不需要 psql 和 node，也不用另配参数；库在本机容器还是外部都一样。前提是已经配好模型。
+
+| 题 | 确认什么 |
+| --- | --- |
+| P01 | 4 张表都在 |
+| P02～P05 | 新会话有回答，会话表、内容表、会话列表表里都有对应记录，归属、条数、序号、内容都对 |
+| P06、P07 | 续聊后库里条数增加；别的用户看不到、打不开 |
+| P08 | 改库里的会话列表表：**不重启**，标题和历史消息立即跟着变 |
+| P09、P10 | 直接在库里造的会话能列出、打开、续聊；标记删除立即消失 |
+| P11 | 接口删除后，库里标成已删除 |
+| R01、R02 | 重启后会话都还在，删掉的不出现 |
+| R03～R06 | 重启后改库：历史消息和**模型的回答**都是新值；没改的对照会话是原值 |
+| R07 | 全库每个会话的条数和序号连续 |
+
+- **改聊天内容表（`session_events`），已经打开的会话不会立即变**：dsh 把会话留在内存里，重启或空闲释放后才重新读库。这是正常的，所以这一项放在重启之后判。改会话列表表要同时更新 `rev`，否则也察觉不到。
+- 不带 `--restart` 只跑 P 开头的题。最近 5 分钟有别人的会话在写就不重启，退出码 3。
+- 测试账号固定是 `DSH-TEST-PG-01`、`-02`，只改自己新建的会话。
+- 验证程度：单主机 + 外部 PostgreSQL 18 上跑过，全部通过；没设库地址、地址不通、口令错时都会报失败。**`--k8s` 没有在真实集群上跑过。**
 
 ## selftest/
 
