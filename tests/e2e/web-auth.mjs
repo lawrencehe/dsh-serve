@@ -85,6 +85,13 @@ try {
   console.log('W6 两项都不配')
   const b = await proxy({})
   check('/usage 照旧去 dsh，没有实例清单，其余不变', (await b.get('/usage/')).json?.name === 'i2' && (await b.get('/_instances')).status === 404 && (await b.get('/x')).json?.name === 'i2')
+
+  console.log('W7 登录 Cookie 的 Secure 属性')
+  const sec = (x) => /;\s*Secure/i.test(String(x.login.headers['set-cookie']?.[0] ?? ''))
+  check('默认带 Secure（只在 HTTPS 下发送）', sec(a) && sec(b))
+  const c = await proxy({ COOKIE_SECURE: '0' })
+  check('COOKIE_SECURE=0：不带 Secure，登录仍然成功，Cookie 可用', c.login.status === 303 && !sec(c) && (await c.get('/x')).json?.name === 'i2')
+  check('COOKIE_SECURE=0：仍是 HttpOnly、SameSite=Lax', /HttpOnly/.test(String(c.login.headers['set-cookie'])) && /SameSite=Lax/.test(String(c.login.headers['set-cookie'])))
 } catch (e) { fail++; console.error(e) } finally {
   for (const c of children) c.kill('SIGKILL')
   for (const s of [i2, i3, stats]) { s.close(); s.closeAllConnections() }

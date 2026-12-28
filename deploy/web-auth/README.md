@@ -24,6 +24,7 @@ kubectl -n <命名空间> logs deploy/<登录代理名> | grep login   # 谁什�
 
 账号表含明文密码，是唯一存放处：放在私有的地方（默认在 `deploy/users.csv`，已被 `.gitignore` 排除），丢了只能逐个 `reset`。
 
+- 登录 Cookie 默认带 `Secure`（浏览器只在 HTTPS 下发送）。入口只有 HTTP 时给代理加环境变量 `COOKIE_SECURE=0`，否则浏览器登录后又回到登录页；明文 HTTP 下口令和 Cookie 都能被抓包，有了 HTTPS 要去掉。K8S 清单模板没有带这一项（Ingress 一般是 HTTPS）。
 - 登录 Cookie 有效期是环境文件的 `DSH_SERVE_WEB_AUTH_SESSION_DAYS`，HMAC 签名、无服务端状态：代理或 dsh 重启都不掉线。换 `DSH_SERVE_WEB_SESSION_KEY` 后 `users.sh apply` 再重启代理 = 所有人重新登录。
 - 账号文件每 15 秒重读；K8S 把 Secret 同步进 Pod 约需 1 分钟。增删账号不用重启任何 Pod。
 - 同一 IP 15 分钟内登录失败 10 次后暂时拒绝（429）。

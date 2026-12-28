@@ -149,6 +149,7 @@ deploy/router/route.sh list                       # 每个实例的状态和人�
 | `restart-dsh` | 研发在工作台终端里自己重启 dsh 的脚本，装在 NAS 的 `$DSH_HOME/bin/` |
 | `login-url.sh` | 打印 dsh 启动 token 登录链接（有登录代理时只作应急） |
 | `nas-migrate.sh`、`nas-sync.mjs` | 从旧数据卷搬到 NAS（只在迁移已有部署时用） |
+| `compose/` | 不用 K8S 的单主机部署：compose 文件、离线包的打包脚本 `pack.sh` 和安装脚本 `install.sh`，见 [compose/README.md](compose/README.md) |
 | `web-auth/` | 账号密码登录代理：`proxy.mjs`、`k8s.yaml.tpl`、账号脚本 `users.sh`，见 [`web-auth/README.md`](web-auth/README.md) |
 
 ## 镜像

@@ -22,6 +22,9 @@ const SESSION_KEY = env('SESSION_KEY')
 const SESSION_DAYS = Number(env('SESSION_DAYS'))
 const TITLE = env('LOGIN_TITLE')
 const COOKIE = 'dsh_serve_auth'
+// 登录 Cookie 默认带 Secure（浏览器只在 HTTPS 下发送）。入口只有 HTTP 时（内网试用、域名和证书还没到位）设 COOKIE_SECURE=0，
+// 否则浏览器登录后不带 Cookie、又回到登录页。明文 HTTP 下口令和 Cookie 都能被抓包，有 HTTPS 之后要改回来
+const COOKIE_SECURE = process.env.COOKIE_SECURE !== '0'
 // 公网不放行的路径前缀：client-api 的路由前缀（默认 /v1）。改了插件的 routePrefix 要同步改这里
 const BLOCKED = env('BLOCKED_PREFIXES').split(',').filter(Boolean)
 if (!(PORT > 0) || !(UP_PORT > 0) || !(SESSION_DAYS > 0)) { console.error('PORT / UPSTREAM_PORT / SESSION_DAYS 要是正数'); process.exit(1) }
@@ -118,7 +121,7 @@ function loginPage(res, { next = '/', error = '', status = 200 } = {}) {
   res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY' })
   res.end(html)
 }
-const cookieAttrs = (maxAge) => '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=' + maxAge
+const cookieAttrs = (maxAge) => '; Path=/; HttpOnly;' + (COOKIE_SECURE ? ' Secure;' : '') + ' SameSite=Lax; Max-Age=' + maxAge
 
 function readBody(req, limit = 8192) {
   return new Promise((resolve, reject) => {
