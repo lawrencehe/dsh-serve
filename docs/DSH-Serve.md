@@ -108,6 +108,8 @@ dsh（DeepSeek Harness）是一个开源的 agent 运行时：agent loop、工�
 
 文件在 `deploy/`，先填 `env.example` 再渲染清单。
 
+![DSH Serve 部署图](images/deployment.svg)
+
 ### 镜像
 
 - **用官方 npm 包装**（`npm install -g @deepseek-ai/dsh@<版本>`），不要从源码构建：源码构建的镜像 6 GB 以上，首次拉取能把节点磁盘打到驱逐阈值。npm 包镜像约 1.15 GB。

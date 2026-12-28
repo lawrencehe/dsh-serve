@@ -13,6 +13,8 @@ App / 网页 ──> 业务网关 ──> 用户路由组件（router/）──>
                           （按用户选实例；单实例可不装） └─ 数据目录、插件目录、工作区 → NAS
 ```
 
+部署图见 [docs/images/deployment.svg](../docs/images/deployment.svg)。
+
 ## 用法：填 env → 渲染 → apply
 
 要的工具：`kubectl`、`docker`（构建机）、`envsubst`（gettext）、`jq`、`node`。
