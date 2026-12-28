@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { closureOf, insertBundle, patchRefs, resolveFrom } from '../lib/partial.mjs'
+import { adminOnlyName, closureOf, insertBundle, isAdminAccount, patchRefs, resolveFrom } from '../lib/partial.mjs'
 
 function tree(files) {
   const web = mkdtempSync(join(tmpdir(), 'plugin-pack-partial-'))
@@ -109,4 +109,25 @@ test('配置层里引用的别的包', () => {
     "    - name: '@deepseek-ai/dsh-agent-preset'", '    - name: cordis:include', '    - name: 显示 名称', '    - name: plain', '    - name: bare-pkg/sub.js',
   ].join('\n')
   assert.deepEqual(patchRefs(text).sort(), ['@x/dsh-plugin-a', '@x/dsh-plugin-b', 'bare-pkg'])
+})
+
+test('两级权限：没配管理员名单时所有人都是管理员', () => {
+  for (const admins of [undefined, []]) for (const who of ['甲', null]) assert.equal(isAdminAccount(who, admins), true)
+})
+test('两级权限：配了名单只认名单里的账号，认不出账号的不算', () => {
+  assert.equal(isAdminAccount('admin', ['admin', '乙']), true)
+  assert.equal(isAdminAccount('乙', ['admin', '乙']), true)
+  assert.equal(isAdminAccount('甲', ['admin']), false)
+  assert.equal(isAdminAccount('Admin', ['admin']), false)
+  assert.equal(isAdminAccount(null, ['admin']), false)
+  assert.equal(isAdminAccount('', ['admin']), false)
+})
+test('两级权限：默认只有管理员能打包的是 @dsh-serve/ 下的插件，前缀可以换', () => {
+  assert.equal(adminOnlyName('@dsh-serve/dsh-plugin-client-api'), true)
+  assert.equal(adminOnlyName('@dsh-serve/dsh-plugin-plugin-pack'), true)
+  assert.equal(adminOnlyName('@acme/dsh-plugin-biz'), false)
+  assert.equal(adminOnlyName('dsh-serve-lookalike'), false)
+  assert.equal(adminOnlyName('@dsh-serve-x/a'), false)
+  assert.equal(adminOnlyName('@acme/dsh-plugin-biz', ['@acme/']), true)
+  assert.equal(adminOnlyName('@dsh-serve/dsh-plugin-client-api', []), false)
 })

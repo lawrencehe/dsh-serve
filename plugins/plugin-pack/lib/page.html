@@ -17,18 +17,19 @@ td.mono,span.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospa
 .dim{color:var(--dim)}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}.hide{display:none}
 progress{width:260px;height:10px}p{margin:4px 0}
 </style></head><body>
-<header><h1>DSH 插件离线包</h1><span class="dim" id="env"></span><span class="dim" id="tick"></span></header>
+<header><h1>DSH 插件离线包</h1><span class="dim" id="env"></span><span class="dim" id="who"></span><span class="dim" id="tick"></span></header>
 <main>
 <div id="banner"></div>
 
 <section class="card"><h2>现在装着的插件</h2>
 <p class="dim">「来源」是装的时候用的地址，带提交号的会单独列出。站点自己的配置（模型、各插件的地址和密钥）不在这张表里，也不会进离线包。</p>
+<p class="hide" id="limited"><b>当前账号不是管理员</b>：这里只列出你可以打包的插件，平台自带的服务化插件不在表里。生成全部插件的包、上传、安装、退回要找管理员。</p>
 <table id="plugins"></table></section>
 
 <section class="card"><h2>生成离线包</h2>
 <p class="dim">在能联网、已经把插件装好并验证过的环境上做。两种：</p>
 <p class="dim">· <b>只生成勾选的插件</b>：在上面的表里勾选，每个插件带上它自己用到的依赖。装到别的环境时只换这几个插件，其余不动；依赖和那边已有的版本不同时两份都保留、各用各的。</p>
-<p class="dim">· <b>全部插件</b>：把上面整张表原样打成一个包，装到别的环境时整份替换。</p>
+<p class="dim" id="fullHint">· <b>全部插件</b>：把上面整张表原样打成一个包，装到别的环境时整份替换。</p>
 <div class="row"><button class="main" id="exportPicked" disabled>只生成勾选的插件</button><button id="export">生成离线包（全部插件）</button><span id="exportState"></span></div></section>
 
 <section class="card" id="installCard"><h2>上传并安装</h2>
@@ -73,6 +74,10 @@ function diffTable(now, next) {
 function render() {
   if (!st) return
   $('env').textContent = '实例 ' + st.instance + ' · dsh ' + (st.dshVersion ?? '未知') + ' · Node ' + st.node + ' · ' + st.platform + '/' + st.arch
+  const admin = st.admin !== false
+  $('who').textContent = st.account ? '账号 ' + st.account + (st.adminsConfigured ? (admin ? '（管理员）' : '（普通）') : '') : ''
+  for (const id of ['limited']) $(id).classList.toggle('hide', admin)
+  for (const id of ['export', 'fullHint']) $(id).classList.toggle('hide', !admin)
   $('plugins').innerHTML = pluginTable(st.plugins)
   for (const box of document.querySelectorAll('input.pick')) box.onchange = () => { if (box.checked) picked.add(box.value); else picked.delete(box.value); $('exportPicked').disabled = !!st.busy || picked.size === 0; $('exportPicked').textContent = picked.size ? '只生成勾选的 ' + picked.size + ' 个插件' : '只生成勾选的插件' }
   $('exportPicked').disabled = !!st.busy || picked.size === 0
@@ -88,8 +93,8 @@ function render() {
     : ex.status === 'failed' ? '<span style="color:var(--red)">失败：' + esc(ex.error) + '</span>'
     : '<a href="' + base + '/api/export/download?id=' + encodeURIComponent(ex.id) + '"><b>下载 ' + esc(ex.name) + '</b></a>　' + (ex.plugins ? '只含 ' + ex.plugins.length + ' 个插件：' + esc(ex.plugins.join('、')) : '全部插件') + '　' + mb(ex.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(ex.sha256) + '</span>　<span class="dim">' + esc(when(ex.at)) + (ex.by ? ' ' + esc(ex.by) : '') + '</span>'
   if (ex?.status === 'ready' && lastExportId === ex.id) { lastExportId = null; location.href = base + '/api/export/download?id=' + encodeURIComponent(ex.id) }
-  $('installCard').classList.toggle('hide', !st.installEnabled)
-  $('prevCard').classList.toggle('hide', !st.installEnabled)
+  $('installCard').classList.toggle('hide', !st.installEnabled || !admin)
+  $('prevCard').classList.toggle('hide', !st.installEnabled || !admin)
   const locked = !!st.busy || !!st.pending || waitingRestart || uploading
   $('upload').disabled = locked
   const sg = st.staged
