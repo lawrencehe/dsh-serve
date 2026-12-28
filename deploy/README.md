@@ -231,6 +231,7 @@ NAS 上的目录（`<子目录>` 是 `DSH_SERVE_NAS_SUBDIR`）：
 - 在库里删会话不要直接删行：运行中的 dsh 察觉不到，要重启才消失。用标记删除并更新 `rev`。
 - 已有文件会话要搬进 PG：临时加环境变量 `DSH_SERVE_SESSION_PG_IMPORT=1` 启动一次（只读旧文件，可重复），搬完去掉。
 - 排错看 NAS 上的运维日志 `$DSH_HOME/logs/ops-<日期>.jsonl`（插件 ops-log）：插件日志（含导入结果、连不上库的告警）只写在这里，`kubectl logs` 里没有。
+- 新部署好之后先跑 `deploy/acceptance/selftest/pg-selftest.sh --k8s <命名空间> <dsh 名> --restart`，说明见 [acceptance/README.md](acceptance/README.md)「会话库自测」。
 - 改了相关配置或升级之后跑 `node deploy/acceptance/selftest/session-pg-selftest.mjs --restart`（会重启一次 dsh 容器）。
 
 ## 附件存对象存储

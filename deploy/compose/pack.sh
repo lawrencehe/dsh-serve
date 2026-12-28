@@ -70,7 +70,7 @@ docker save "$PG_IMAGE" | gzip -6 > "$B/images/postgres.tar.gz"
 say "[4/6] 脚本和配置"
 cp "$HERE/docker-compose.yml" "$HERE/env.example" "$B/compose/"; cp "$ROOT/deploy/deploy.patch.yml" "$B/"
 cp "$ROOT/deploy/web-auth/proxy.mjs" "$B/web-auth/"
-cp "$ROOT/deploy/acceptance/selftest/upload-selftest.mjs" "$B/selftest/"
+cp "$ROOT/deploy/acceptance/selftest/"{upload-selftest.mjs,pg-selftest.mjs,pg-selftest.sh} "$B/selftest/"; chmod 755 "$B/selftest/pg-selftest.sh"
 cp "$HERE/install.sh" "$B/"; chmod 755 "$B/install.sh"; cp "$HERE/BUNDLE-README.md" "$B/README.md"
 COMPOSE_VER="主机自带"
 if [ -n "$COMPOSE_BIN" ]; then

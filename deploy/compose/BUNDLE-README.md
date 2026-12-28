@@ -26,8 +26,9 @@ sudo /opt/dsh-serve/install.sh user add <账号>             # 建工作台登�
 
 1. **配模型**：登录工作台「设置 → 模型」加提供商（OpenAI 兼容接口），`apiKeyEnv` 填 `LLM_API_KEY`；key 写进 `secrets.env` 的 `DSH_SERVE_LLM_API_KEY`，然后 `install.sh up`。主机要能访问模型接口。
 2. **装业务插件**：主机能访问插件所在的 Git 仓库和 npm 源时，在工作台「插件」里装。**主机不能联网时**用插件离线包：在一个能联网、dsh 版本相同、已经把插件装好的环境打开 `/plugin-pack/` 点「生成离线包」，把文件搬过来，在这台主机的 `/plugin-pack/` 页面上传、核对、安装（dsh 会重启一次），有问题可以退回上一份。升级本包以后要把离线包再上传安装一次。
-3. **入口**：要 HTTPS 或 80 / 443 端口时，前面放一个反向代理转到登录代理；要支持 WebSocket、不缓冲、长连接不超时。
-4. **备份**：整个安装目录。库在 `data/pg`，也可以进 `postgres` 容器 `pg_dump`。
+3. **测会话库**：配好模型后跑 `sudo /opt/dsh-serve/app/selftest/pg-selftest.sh --restart`（会重启一次 dsh，调模型约 8 问），确认会话真的写进 PG、重启后能从 PG 恢复。换成外部 PostgreSQL 之后也要跑。
+4. **入口**：要 HTTPS 或 80 / 443 端口时，前面放一个反向代理转到登录代理；要支持 WebSocket、不缓冲、长连接不超时。
+5. **备份**：整个安装目录。库在 `data/pg`，也可以进 `postgres` 容器 `pg_dump`。
 
 ## 升级和回退
 
