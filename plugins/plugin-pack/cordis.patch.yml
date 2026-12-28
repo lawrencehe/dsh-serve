@@ -7,3 +7,4 @@
         install: true
         confirmDelayMs: 20000
         # admins: [账号1, 账号2]   # 管理员名单（登录代理的账号）。不配：不分级，登录了的账号都能做全部操作
+        # othersInstall: false     # 配了名单以后，其他账号默认能上传、安装、退回只含业务插件的包；设成 false 就都不能

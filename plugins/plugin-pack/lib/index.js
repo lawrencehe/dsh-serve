@@ -11,7 +11,7 @@
  *   - 确认：换上以后本插件起来并等过 confirmDelayMs，才算装成；没等到就又重启的，apply.mjs 自动换回上一份。
  * 页面和接口挂在 route（默认 /plugin-pack）下，按 dsh 的默认规则要登录。写操作另要带请求头 x-plugin-pack: 1（别的网站的页面带不上）。
  * 两级权限（配置项 admins，防误操作用，不是安全边界）：配了管理员名单以后，名单外的账号看不到、也打包不了 adminOnly 前缀的插件
- * （默认 @dsh-serve/），不能生成全部插件的包，不能上传、安装、退回。没配名单时不分级。
+ * （默认 @dsh-serve/），不能生成全部插件的包；上传、安装、退回只能对「只含业务插件的按插件的包」做（othersInstall: false 时都不能做）。没配名单时不分级。
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
@@ -21,7 +21,7 @@ import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { DOT, KEEP, readState, rootsOf, stateFileOf, writeState } from './apply.mjs'
-import { adminOnlyName, closureOf, DEFAULT_ADMIN_ONLY, insertBundle, isAdminAccount, patchRefs } from './partial.mjs'
+import { adminOnlyName, closureOf, DEFAULT_ADMIN_ONLY, insertBundle, isAdminAccount, openManifest, patchRefs } from './partial.mjs'
 
 export const name = 'dsh-serve-plugin-pack'
 const PAGE = new URL('./page.html', import.meta.url)
@@ -114,6 +114,7 @@ export function apply(ctx, config = {}) {
   const list = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]).map(String).filter(Boolean)
   const admins = list(config.admins)                                          // 空：不分级，所有人都是管理员
   const adminOnly = config.adminOnly == null ? DEFAULT_ADMIN_ONLY : list(config.adminOnly)
+  const othersInstall = config.othersInstall !== false                        // 名单外的账号能不能上传、安装、退回只含业务插件的包
   const proxyKey = Buffer.from(process.env[config.proxyKeyEnv || 'DSH_SERVE_PROXY_KEY'] ?? '')
   const roots = rootsOf(home, profile), [web, local] = roots
   const stateFile = stateFileOf(home, profile)
@@ -209,7 +210,8 @@ export function apply(ctx, config = {}) {
   const fingerprint = () => { try { return createHash('sha256').update(readFileSync(join(web.dir, 'package.json'))).digest('hex') } catch { return null } }
   const readJsonFile = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return null } }
   const copyTree = (from, to, exclude) => run('sh', ['-c', 'tar -C "$1" --anchored ' + exclude.map((n) => "--exclude='./" + n + "'").join(' ') + ' -cf - . | tar -C "$2" -xf -', 'sh', from, to])
-  async function verifyAndStage(up) {
+  /** gate(manifest)：这个账号不能装这个包时返回原因；在动暂存目录之前问，被拒的不影响先前通过的包 */
+  async function verifyAndStage(up, gate) {
     const size = (await stat(up.file)).size
     if (size !== up.size) throw new Error('只收到 ' + size + ' 字节，应为 ' + up.size + '，请重新上传')
     const sha256 = await sha256Of(up.file)
@@ -226,6 +228,8 @@ export function apply(ctx, config = {}) {
     if (bad !== undefined) throw new Error('包里有不该有的路径：' + bad.slice(0, 200))
     const problem = manifestProblem(manifest, here)
     if (problem) throw new Error(problem)
+    const denied = gate?.(manifest)
+    if (denied) throw Object.assign(new Error(denied), { denied: true })
     const more = manifest.format === FORMAT_PLUGINS ? await stagePlugins(up, manifest) : await stageFull(up, names)
     return { name: up.name, size, sha256, shaChecked: !!want, manifest, by: up.by, at: new Date().toISOString(), ...more }
   }
@@ -323,19 +327,24 @@ export function apply(ctx, config = {}) {
   }
   /** 这个包名单外的账号能不能看、能不能下：只有按插件生成、且不含管理员才能打包的插件的 */
   const openExport = (job) => !!job?.plugins && !job.plugins.some((n) => adminOnlyName(n, adminOnly))
+  /** 已上传的包、现在装着的那一份（状态里的记录）是不是名单外的账号也能动的 */
+  const openRecord = (rec) => openManifest(rec?.manifest, adminOnly)
   function status(who) {
     const s = state(), admin = isAdminAccount(who, admins)
     const full = {
       instance, ...here, self: { name: SELF.name, version: SELF.version }, installEnabled, chunkBytes, maxPackBytes, busy,
-      account: who, admin, adminsConfigured: admins.length > 0,
+      account: who, admin, adminsConfigured: admins.length > 0, installAllowed: admin || othersInstall,
       plugins: listPlugins(web.dir),
       export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at, plugins: exported.plugins ?? null },
       current: s.current ?? null, previous: hasPrev() ? (s.previous ?? { name: null }) : null,
       staged: s.staged ?? null, pending: s.pending ?? null, trial: s.trial ?? null, last: s.last ?? null,
     }
     if (admin) return full
-    // 名单外的账号：不列管理员才能打包的插件；别人生成的含这些插件的包、已上传的包、上一份都不给看（这些操作它也做不了）
-    return { ...full, plugins: full.plugins.filter((p) => !adminOnlyName(p.name, adminOnly)), export: openExport(exported) ? full.export : null, staged: null, previous: null }
+    // 名单外的账号：不列管理员才能打包的插件；别人生成的含这些插件的包不给看。
+    // 已上传的包只在它只含业务插件时给看（它能装）；上一份只在现在装着的是这样的包时给看（它能退）。看不到但其实有的，用 stagedHidden / previousLocked 标出来
+    const seeStaged = othersInstall && openRecord(s.staged), seePrev = othersInstall && openRecord(s.current)
+    return { ...full, plugins: full.plugins.filter((p) => !adminOnlyName(p.name, adminOnly)), export: openExport(exported) ? full.export : null,
+      staged: seeStaged ? full.staged : null, stagedHidden: !!s.staged && !seeStaged, previous: seePrev ? full.previous : null, previousLocked: !!full.previous && !seePrev }
   }
   async function handler(req, res) {
     try {
@@ -373,10 +382,13 @@ export function apply(ctx, config = {}) {
         build(job).finally(() => { busy = null })
         return send(res, 202, status(who))
       }
-      if (!admin) return deny(({ '/api/upload/start': '上传', '/api/upload/chunk': '上传', '/api/upload/finish': '上传', '/api/staged/discard': '放弃已上传的包', '/api/install': '安装', '/api/rollback': '退回' })[path] ?? '做这个操作')
+      if (!admin && !othersInstall) return deny(({ '/api/upload/start': '上传', '/api/upload/chunk': '上传', '/api/upload/finish': '上传', '/api/staged/discard': '放弃已上传的包', '/api/install': '安装', '/api/rollback': '退回' })[path] ?? '做这个操作')
       if (!installEnabled) return fail(res, 403, '这个环境没有开安装（配置项 install: false），只能生成离线包')
 
+      // 名单外的账号不能顶掉管理员已上传、等着安装的包
+      const lockedStaged = () => { const sg = state().staged; return !admin && !!sg && !openRecord(sg) }
       if (path === '/api/upload/start') {
+        if (lockedStaged()) return deny('替换已上传的包（它不是只含业务插件的包）')
         const body = await readJson(req), size = Number(body.size)
         if (!PACK_NAME.test(String(body.name ?? ''))) return fail(res, 400, '文件名要以 .tar.gz 结尾，只能有字母、数字、点、横线、下划线')
         if (!Number.isSafeInteger(size) || size <= 0 || size > maxPackBytes) return fail(res, 400, '文件大小不对或超过上限 ' + maxPackBytes + ' 字节')
@@ -408,14 +420,17 @@ export function apply(ctx, config = {}) {
         if (!up) return fail(res, 404, '没有这次上传（可能 dsh 重启过），请重新上传')
         if (busy) return fail(res, 409, '正在' + busy + '，等它做完')
         if (state().pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
+        if (lockedStaged()) return deny('替换已上传的包（它不是只含业务插件的包）')
         busy = '校验上传的包'
         try {
-          const staged = await verifyAndStage(up)
+          const staged = await verifyAndStage(up, admin ? null : (m) => openManifest(m, adminOnly) ? null
+            : m.format === FORMAT_PLUGINS ? '上传含 ' + m.plugins.map((p) => String(p?.name)).filter((n) => adminOnlyName(n, adminOnly)).join('、') + ' 的包' : '上传全部插件的包')
           update((s) => { s.staged = staged })
           audit('upload', who, { name: staged.name, size: staged.size, sha256: staged.sha256, from: staged.manifest.instance, plugins: staged.manifest.plugins.length })
           busy = null
           return send(res, 200, status(who))
         } catch (e) {
+          if (e?.denied) return deny(e.message)
           audit('upload-rejected', who, { name: up.name, error: String(e?.message ?? e) })
           if (!existsSync(join(web.dir, DOT, 'staged')) && state().staged) update((s) => { s.staged = null })   // 合并到一半才发现不行的，先前暂存的也已经清掉了
           return fail(res, 422, String(e?.message ?? e))
@@ -423,6 +438,7 @@ export function apply(ctx, config = {}) {
       }
       if (path === '/api/staged/discard') {
         if (busy || state().pending) return fail(res, 409, '现在不能放弃：有操作在进行')
+        if (lockedStaged()) return deny('放弃已上传的包（它不是只含业务插件的包）')
         dropStaged(); update((s) => { s.staged = null }); audit('discard', who)
         return send(res, 200, status(who))
       }
@@ -433,6 +449,9 @@ export function apply(ctx, config = {}) {
         if (s.pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
         if (action === 'install' && (!s.staged || !existsSync(join(web.dir, DOT, 'staged')))) return fail(res, 409, '还没有上传并通过校验的包')
         if (action === 'rollback' && !hasPrev()) return fail(res, 409, '没有上一份可退')
+        // 名单外的账号：只能装只含业务插件的包；只能退掉这样的一次安装（现在装着的就是它），退别的会动到服务化插件
+        if (!admin && action === 'install' && !openRecord(s.staged)) return deny('安装这个包（它不是只含业务插件的包）')
+        if (!admin && action === 'rollback' && !openRecord(s.current)) return deny('退回（上一次装上的不是只含业务插件的包）')
         // 按插件的包是在「上传时的插件目录」的副本上合并的：之后这里又装过、卸过插件，照副本换上去会把那些改动冲掉
         if (action === 'install' && s.staged.kind === 'plugins' && s.staged.baseFingerprint !== fingerprint()) return fail(res, 409, '上传之后这里装着的插件有变化，请放弃这个包重新上传')
         update((st) => { st.pending = { action, by: who, at: new Date().toISOString() } })

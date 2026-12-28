@@ -97,4 +97,9 @@ export function patchRefs(text) {
 export const DEFAULT_ADMIN_ONLY = ['@dsh-serve/']
 export const adminOnlyName = (name, prefixes = DEFAULT_ADMIN_ONLY) => prefixes.some((p) => String(name).startsWith(p))
 /** 这个账号是不是管理员。没配名单时不分级，所有人都是；配了以后只认名单里的账号，认不出账号的（不是经登录代理进来的）不算 */
+/**
+ * 名单外的账号能不能上传、安装、退回这个包（看清单）：只有按插件的包、且里面没有管理员才能打包的插件。
+ * 全部插件的包必然带着服务化插件，不算。
+ */
+export const openManifest = (manifest, prefixes = DEFAULT_ADMIN_ONLY) => manifest?.format === 2 && Array.isArray(manifest.plugins) && manifest.plugins.length > 0 && manifest.plugins.every((p) => typeof p?.name === 'string' && !adminOnlyName(p.name, prefixes))
 export const isAdminAccount = (account, admins) => !admins?.length || (account != null && admins.includes(account))

@@ -18,7 +18,8 @@ const USER_A = '@dsh-serve/e2e-pack-user-a', USER_B = '@dsh-serve/e2e-pack-user-
 const cfg = (more = '') => '- id: dsh-serve-plugin-pack\n  config: {confirmDelayMs: 1500, restartDelayMs: 100, chunkBytes: 65536' + more + '}\n'
 let srcCfg = cfg()
 const src = await createEnv({ name: 'plugin-pack-src', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/inspect', '../tests/e2e/fixtures/pack-user-a'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => srcCfg + '# ' + SECRET + '\n' })
-const dst = await createEnv({ name: 'plugin-pack-dst', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/pack-user-b'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => cfg() + '# dst-site-config\n' })
+let dstCfg = cfg()
+const dst = await createEnv({ name: 'plugin-pack-dst', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/pack-user-b'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => dstCfg + '# dst-site-config\n' })
 // 同一个包 LIB：src 的共用位置装 1.0.0（插件 A 用），dst 的共用位置装 2.0.0（插件 B 用）。等于 pnpm 把依赖装在共用位置的样子
 function putLib(env, version, user) {
   const nm = join(env.dshHome, 'profiles/web/node_modules'), dir = join(nm, LIB)
@@ -42,14 +43,14 @@ async function api(env, path, { method = 'GET', headers = login, body } = {}) {
 }
 const post = (env, path, body, headers = W) => api(env, path, { method: 'POST', headers: body === undefined ? headers : { ...headers, 'content-type': typeof body === 'string' ? 'application/json' : 'application/octet-stream' }, body })
 const names = (list) => (list ?? []).map((p) => p.name)
-async function upload(env, name, buf, chunk = 65536) {
-  const start = await post(env, '/api/upload/start', JSON.stringify({ name, size: buf.length }))
+async function upload(env, name, buf, headers = W, chunk = 65536) {
+  const start = await post(env, '/api/upload/start', JSON.stringify({ name, size: buf.length }), headers)
   if (start.status !== 200) return start
   for (let off = 0; off < buf.length; off += chunk) {
-    const r = await post(env, '/api/upload/chunk?id=' + start.json.id + '&offset=' + off, buf.subarray(off, off + chunk))
+    const r = await post(env, '/api/upload/chunk?id=' + start.json.id + '&offset=' + off, buf.subarray(off, off + chunk), headers)
     if (r.status !== 200) return r
   }
-  return post(env, '/api/upload/finish?id=' + start.json.id)
+  return post(env, '/api/upload/finish?id=' + start.json.id, undefined, headers)
 }
 // 入口脚本里「启动前换目录」的那一段，原样拿出来跑：它用的是环境里已装插件带的 apply.mjs，不是仓库里的
 const entry = readFileSync(join(ROOT, 'deploy/entrypoint.sh'), 'utf8')
@@ -250,7 +251,7 @@ try {
   check('生成照常', (await post(src, '/api/export')).status === 202)
   await until(async () => (await api(src, '/api/status')).json.export.status !== 'building', 120000, '打包')
 
-  section('11 两级权限：配了管理员名单以后，名单外的账号只能打包业务插件')
+  section('11 两级权限（生成这边）：配了管理员名单以后，名单外的账号只能打包业务插件')
   // 题目里的插件都在 @dsh-serve/ 下，所以把「只有管理员能打包」的前缀换成服务化插件和 EXTRA，留 USER_A 当业务插件；默认前缀由单元测试管
   await src.stop()
   srcCfg = cfg(", admins: ['管理员'], adminOnly: ['@dsh-serve/dsh-plugin-', '" + EXTRA + "']"); src.writePatch()
@@ -265,8 +266,6 @@ try {
   check('认不出账号的（没带账号头）：当成名单外', n0.admin === false && JSON.stringify(names(n0.plugins)) === JSON.stringify([USER_A]), JSON.stringify(n0.plugins && names(n0.plugins)))
   const d1 = await post(src, '/api/export', undefined, dev.w), d2 = await post(src, '/api/export', JSON.stringify({ plugins: [USER_A, SELF] }), dev.w)
   check('名单外：生成全部插件的包 403；勾选里带了服务化插件 403，说出是哪个；都没开始打包', d1.status === 403 && /管理员/.test(d1.json.error) && d2.status === 403 && d2.json.error.includes(SELF) && !d2.json.error.includes(USER_A) && (await stOf(boss)).busy === null, d1.status + ' ' + d2.status + ' ' + d2.json?.error)
-  const d3 = [await post(src, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 10 }), dev.w), await post(src, '/api/upload/finish?id=x', undefined, dev.w), await post(src, '/api/staged/discard', undefined, dev.w), await post(src, '/api/install', undefined, dev.w), await post(src, '/api/rollback', undefined, dev.w)]
-  check('名单外：上传、放弃、安装、退回都是 403，没有等着生效的操作', d3.every((r) => r.status === 403 && /管理员/.test(r.json.error)) && (await stOf(boss)).pending === null, d3.map((r) => r.status).join(' '))
   const d4 = await post(src, '/api/export', JSON.stringify({ plugins: [USER_A] }), dev.w)
   const d5 = d4.status === 202 ? await waitExport(dev) : {}
   const d6 = d5.export ? await api(src, '/api/export/download?id=' + d5.export.id, { headers: dev.r }) : {}
@@ -281,10 +280,51 @@ try {
   const a5 = a4.status === 202 ? await waitExport(boss) : {}
   const d9 = a5.export ? await api(src, '/api/export/download?id=' + a5.export.id, { headers: dev.r }) : {}
   check('管理员按插件打的服务化插件的包：名单外同样看不到、下不了', a5.export?.status === 'ready' && (await stOf(dev)).export === null && d9.status === 403, JSON.stringify(a5.export) + ' ' + d9.status)
+  const selfPack = a5.export ? (await api(src, '/api/export/download?id=' + a5.export.id, { headers: boss.r })).buf : Buffer.alloc(0), selfPackName = a5.export?.name
   const a6 = await post(src, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 10 }), boss.w)
   check('管理员：上传照常', a6.status === 200 && !!a6.json.id, a6.status + ' ' + JSON.stringify(a6.json))
   const log = readFileSync(join(src.dshHome, 'logs/plugin-pack.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
-  check('被拒的操作记进操作记录，带账号', log.some((l) => l.event === 'denied' && l.by === '研发甲' && /安装/.test(l.what)) && log.some((l) => l.event === 'denied' && l.by === '研发甲' && /全部插件/.test(l.what)), JSON.stringify(log.filter((l) => l.event === 'denied').slice(0, 3)))
+  check('被拒的操作记进操作记录，带账号', log.some((l) => l.event === 'denied' && l.by === '研发甲' && /全部插件/.test(l.what)), JSON.stringify(log.filter((l) => l.event === 'denied').slice(0, 3)))
+
+  section('12 两级权限（安装这边）：名单外的账号能上传、安装、退回只含业务插件的包，别的包不行')
+  await dst.stop()
+  const levels = ", admins: ['管理员'], adminOnly: ['@dsh-serve/dsh-plugin-', '" + EXTRA + "']"
+  dstCfg = cfg(levels); dst.writePatch()
+  await dst.start()
+  const dstOf = async (u) => (await api(dst, '/api/status', { headers: u.r })).json
+  const settled = (u) => until(async () => { const s = await dstOf(u); return !s.trial && !s.pending && s }, 15000, '确认')
+  const e0 = await dstOf(dev), b0 = await dstOf(boss)
+  check('名单外：状态里标明能用上传安装；现在装着的不是业务插件的包，上一份不给看、标明要找管理员', e0.admin === false && e0.installAllowed === true && e0.staged === null && e0.stagedHidden === false && e0.previous === null && e0.previousLocked === true && !!b0.previous && b0.installAllowed === true, JSON.stringify({ previous: e0.previous, locked: e0.previousLocked, boss: b0.previous?.name }))
+  const e1 = await post(dst, '/api/rollback', undefined, dev.w)
+  check('名单外：这时退回是 403，没有重启', e1.status === 403 && /管理员/.test(e1.json.error) && (await dstOf(boss)).pending === null, e1.status + ' ' + e1.json?.error)
+  const e2 = await upload(dst, goodName, good, dev.w)
+  const e3 = await upload(dst, selfPackName, selfPack, dev.w)
+  check('名单外：上传全部插件的包 403；上传按插件但含服务化插件的包 403，说出是哪个；都没进暂存', e2.status === 403 && /全部插件/.test(e2.json.error) && e3.status === 403 && e3.json.error.includes(SELF) && (await dstOf(boss)).staged === null, e2.status + ' ' + e2.json?.error + ' | ' + e3.status + ' ' + e3.json?.error)
+  const b1 = await upload(dst, goodName, good, boss.w)
+  const e4 = await dstOf(dev)
+  const e5 = [await post(dst, '/api/upload/start', JSON.stringify({ name: partialName, size: partial.length }), dev.w), await post(dst, '/api/staged/discard', undefined, dev.w), await post(dst, '/api/install', undefined, dev.w)]
+  const b2 = await dstOf(boss)
+  check('管理员上传了全部插件的包：名单外看不到它（只知道有），不能顶掉、放弃、安装它；包还在，没有重启', b1.status === 200 && e4.staged === null && e4.stagedHidden === true && e5.every((r) => r.status === 403 && /管理员/.test(r.json.error)) && b2.staged?.name === goodName && b2.pending === null, b1.status + ' ' + e5.map((r) => r.status).join(' '))
+  const b3 = await post(dst, '/api/staged/discard', undefined, boss.w)
+  const before = await dstOf(boss)
+  const e6 = await upload(dst, partialName, partial, dev.w)
+  check('名单外：上传只含业务插件的包，进暂存，自己能看到', b3.status === 200 && e6.status === 200 && e6.json.staged?.kind === 'plugins' && e6.json.stagedHidden === false && JSON.stringify(names(e6.json.staged.manifest.plugins)) === JSON.stringify([USER_A]), e6.status + ' ' + JSON.stringify(e6.json?.error ?? e6.json?.staged?.name))
+  const e7 = await post(dst, '/api/install', undefined, dev.w); const re12 = await restartLikeContainer(dst)
+  const e8 = await settled(dev), b4 = await dstOf(boss)
+  check('名单外：安装，重启后装上并确认，操作人是它；只多出这个业务插件', e7.status === 202 && re12.exited && /已换上/.test(re12.apply) && e8.last?.ok === true && e8.last.by === '研发甲' && JSON.stringify(sorted(names(b4.plugins))) === JSON.stringify(sorted([...names(before.plugins), USER_A])), e7.status + ' ' + JSON.stringify(e8.last))
+  check('名单外：这次是它能退的，看得到上一份', !!e8.previous && e8.previousLocked === false, JSON.stringify(e8.previous))
+  const e9 = await post(dst, '/api/rollback', undefined, dev.w); const re13 = await restartLikeContainer(dst)
+  const b5 = await dstOf(boss), e10 = await dstOf(dev)
+  check('名单外：退回这一次，重启后回到安装之前；之后现在装着的又不是业务插件的包了，再退要找管理员', e9.status === 202 && re13.exited && /已退回/.test(re13.apply) && JSON.stringify(sorted(names(b5.plugins))) === JSON.stringify(sorted(names(before.plugins))) && b5.last?.action === 'rollback' && b5.last.by === '研发甲' && e10.previous === null && e10.previousLocked === true, e9.status + ' ' + JSON.stringify(b5.last))
+  const log2 = readFileSync(join(dst.dshHome, 'logs/plugin-pack.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+  check('操作记录：被拒的上传、安装、退回各有一条 denied；装上和退回记的是这个账号', ['上传全部插件', '安装', '退回'].every((w) => log2.some((l) => l.event === 'denied' && l.by === '研发甲' && l.what.includes(w))) && log2.some((l) => l.event === 'install' && l.by === '研发甲') && log2.some((l) => l.event === 'rollback' && l.by === '研发甲'), JSON.stringify(log2.filter((l) => l.event === 'denied').map((l) => l.what)))
+  await dst.stop()
+  dstCfg = cfg(levels + ', othersInstall: false'); dst.writePatch()
+  await dst.start()
+  const f0 = await dstOf(dev)
+  const f1 = [await post(dst, '/api/upload/start', JSON.stringify({ name: partialName, size: partial.length }), dev.w), await post(dst, '/api/upload/finish?id=x', undefined, dev.w), await post(dst, '/api/staged/discard', undefined, dev.w), await post(dst, '/api/install', undefined, dev.w), await post(dst, '/api/rollback', undefined, dev.w)]
+  const f2 = await post(dst, '/api/upload/start', JSON.stringify({ name: partialName, size: partial.length }), boss.w)
+  check('othersInstall: false：名单外的上传、放弃、安装、退回都是 403，状态里标明不能用；管理员照常', f0.installAllowed === false && f1.every((r) => r.status === 403 && /管理员/.test(r.json.error)) && f2.status === 200 && (await dstOf(boss)).pending === null, f0.installAllowed + ' ' + f1.map((r) => r.status).join(' ') + ' ' + f2.status)
 
   failed = await src.finish()
 } catch (error) { failed = await src.finish(error) }
