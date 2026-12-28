@@ -9,7 +9,7 @@
  *   - 上传：分片收下，校验（校验值、清单、dsh 版本、路径），解到暂存目录。
  *   - 安装 / 退回：只记一个「等着生效」的标记，然后让 dsh 退出；容器重新拉起时由 lib/apply.mjs 在 dsh 启动前把目录换好。
  *   - 确认：换上以后本插件起来并等过 confirmDelayMs，才算装成；没等到就又重启的，apply.mjs 自动换回上一份。
- * 页面和接口挂在 route（默认 /plugin-pack）下，按 dsh 的默认规则要登录。写操作另要带请求头 x-dsh-serve-plugin-pack: 1（别的网站的页面带不上）。
+ * 页面和接口挂在 route（默认 /plugin-pack）下，按 dsh 的默认规则要登录。写操作另要带请求头 x-plugin-pack: 1（别的网站的页面带不上）。
  * 两级权限（配置项 admins，防误操作用，不是安全边界）：配了管理员名单以后，名单外的账号看不到、也打包不了 adminOnly 前缀的插件
  * （默认 @dsh-serve/），不能生成全部插件的包，不能上传、安装、退回。没配名单时不分级。
  */
@@ -28,7 +28,9 @@ const PAGE = new URL('./page.html', import.meta.url)
 const SELF = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const FORMAT = 1            // 整份：包里是 web/ 和 local-plugins/，安装时整份替换
 const FORMAT_PLUGINS = 2    // 按插件：包里是 plugins/<包名>/（带着它自己的依赖），安装时只换这几个，其余不动
-const HEADER = 'x-dsh-serve-plugin-pack'
+// 名字不能以 x-dsh-serve- 开头：登录代理（deploy/web-auth/proxy.mjs）会把客户端带来的这类头全部删掉（防伪造信任头），页面发的就到不了这里
+export const WRITE_HEADER = 'x-plugin-pack'
+const HEADER = WRITE_HEADER
 const PACK_NAME = /^[A-Za-z0-9._-]{1,120}\.tar\.gz$/
 
 /** 正在运行的 dsh 的版本：镜像里有 DSH_VERSION；没有就从可执行文件往上找 @deepseek-ai/dsh 的 package.json */
