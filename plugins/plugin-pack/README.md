@@ -63,6 +63,8 @@
 
 每次安装或退回，在操作记录里落一条 `result`：`by`（账号）、`at`（时间）、`action`（`install` / `rollback`）、`ok`、`pack`（包名；退回时是被退掉的那一份）、`kind`、`plugins`（按插件的包：每个插件 `名字@版本`；全部插件的包只给 `pluginCount`）、`message`。换上以后 dsh 没起来、自动退回的，是 `ok: false, rolledBack: true` 加原因。同一次结果只记一条。
 
+**页面上的「更新记录」**列出最近 `historyMax`（默认 30）次的结果。**退回撤掉的是最近一次安装，不分是谁装的**：甲装了 A、乙接着装了 B，这时甲点退回，撤掉的是乙的 B。所以「上一份」那一块和确认框里写明这次会撤掉谁在什么时候装的哪些插件，不是自己装的会提醒。别人已经接着装过以后要撤自己的插件，重新上传旧版本的包覆盖。
+
 操作记录的每一条同时作为事件 `dsh-serve/plugin-pack` 发出，**运维日志插件（`ops-log` 0.1.4 起）接了就记进运维日志**（`source: plugin-pack`），查法见 `plugins/ops-log/README.md`。没装运维日志插件时只在 `plugin-pack.jsonl` 里。
 
 ## 两种包
@@ -143,6 +145,7 @@ dsh 起来以后插件代码已经读进内存，运行中换目录既不生效�
 | `install` | `true` | `false` 时只留生成，上传、安装、退回都返回 403。多个实例共用一个插件目录时用（见「限制」） |
 | `admins` | 不配 | 管理员名单（登录代理的账号名）。不配或为空：不分级。见「两级权限」 |
 | `lockIdleMs` | `600000` | 占着更新的人多久没有动作就自动让出。见「同一时间只让一个人更新」 |
+| `historyMax` | `30` | 页面上「更新记录」留最近多少次 |
 | `reportDelayMs` | `3000` | 启动后等多久补记上一次安装 / 退回的结果（等运维日志插件先起来） |
 | `othersInstall` | `true` | 配了 `admins` 以后，其他账号能不能上传、安装、退回只含业务插件的包。`false`：都不能（0.3.x 的行为） |
 | `adminOnly` | `['@dsh-serve/']` | 只有管理员能看到、能打包的插件：包名以这些前缀开头的。只在配了 `admins` 时起作用 |
@@ -156,7 +159,7 @@ dsh 起来以后插件代码已经读进内存，运行中换目录既不生效�
 | 方法和路径 | 作用 |
 | --- | --- |
 | `GET /` | 页面 |
-| `GET /api/status` | 现在装着的插件、生成进度、已上传的包、等着生效的操作、最近一次结果；`account`、`admin`、`adminsConfigured` 是当前账号和级别，`installAllowed` 是这个账号能不能用上传安装。不是管理员时只给它能看的那部分；`stagedHidden`、`previousLocked` 表示有已上传的包、有上一份，但它动不了；`lock` 是现在谁占着更新（`by`、`at`、`mine`），没人占是 `null` |
+| `GET /api/status` | 现在装着的插件、生成进度、已上传的包、等着生效的操作、最近一次结果；`account`、`admin`、`adminsConfigured` 是当前账号和级别，`installAllowed` 是这个账号能不能用上传安装。不是管理员时只给它能看的那部分；`stagedHidden`、`previousLocked` 表示有已上传的包、有上一份，但它动不了；`lock` 是现在谁占着更新（`by`、`at`、`mine`），没人占是 `null`；`history` 是最近的安装、退回结果（最新在前）；`undo` 是点退回会撤掉的那一次安装（谁、什么时候装的、哪些插件） |
 | `POST /api/export` | 开始生成（后台打包，进度看 status）。请求体 `{"plugins": ["<包名>", …]}` 是只生成这几个；不带或为空是全部 |
 | `GET /api/export/download?id=` | 下载生成好的包。只留最新的一个 |
 | `POST /api/upload/start` | `{name, size}` → `{id, chunkBytes}` |

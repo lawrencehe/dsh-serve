@@ -358,6 +358,8 @@ try {
   const okOne = results.findLast((l) => l.ok === true && l.action === 'install')
   check('操作记录里每次更新有一条结果：谁、哪个包、哪些插件什么版本、成功', okOne?.by === '研发甲' && okOne.pack === partialName && okOne.kind === 'plugins' && JSON.stringify(okOne.plugins) === JSON.stringify([USER_A + '@0.0.0']) && !!okOne.at, JSON.stringify(okOne))
   check('没装成自动退回的那次（第 6 节）也有结果：失败、原因、是哪个包；手动退回也有', results.some((l) => l.ok === false && l.rolledBack === true && l.pack === goodName && l.by === '研发甲' && /没有正常启动/.test(l.message)) && results.some((l) => l.action === 'rollback' && l.ok === true && l.pack === partialName), JSON.stringify(results.map((l) => [l.action, l.ok, l.pack])))
+  check('状态里带更新记录（最新的在前），页面用它显示', g14.history?.[0]?.at === okOne?.at && g14.history[0].by === '研发甲' && g14.history.some((h) => h.ok === false && h.rolledBack === true) && g14.history.length === results.length, JSON.stringify((g14.history ?? []).map((h) => [h.action, h.ok, h.by])))
+  check('状态里写明点退回会撤掉哪一次安装：谁、什么时候装的、哪些插件；乙也看得到是甲装的', g14.undo?.by === '研发甲' && g14.undo.at === okOne?.at && g14.undo.pack === partialName && JSON.stringify(g14.undo.plugins) === JSON.stringify([USER_A + '@0.0.0']) && (await dstOf(dev2)).undo?.by === '研发甲', JSON.stringify(g14.undo))
   check('同一次结果只记一条（重启不重复记）', new Set(results.map((l) => l.at)).size === results.length, results.length + ' 条')
   check('被占用挡住的操作有记录，带是谁占着', rec.some((l) => l.event === 'lock-busy' && l.by === '研发乙' && l.holder === '研发甲') && rec.some((l) => l.event === 'lock-released' && l.by === '管理员' && l.holder === '研发甲'))
   const opsDir = join(dst.work, 'ops')

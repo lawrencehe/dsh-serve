@@ -40,6 +40,10 @@ progress{width:260px;height:10px}p{margin:4px 0}
 <div id="staged" class="hide"></div></section>
 
 <section class="card" id="prevCard"><h2>上一份</h2><div id="prev"></div></section>
+
+<section class="card"><h2>更新记录</h2>
+<p class="dim">最近的安装和退回：谁、什么时候、哪个包、成没成。退回撤掉的是<b>最近一次安装</b>，不一定是你自己装的那一次，点之前先看这里。</p>
+<table id="history"></table></section>
 </main>
 <script>
 const $ = (id) => document.getElementById(id)
@@ -119,12 +123,15 @@ function render() {
     $('install').onclick = () => act('install', '确认安装？\n\n' + (sg.kind === 'plugins' ? '会换掉（或加上）包里的 ' + m.plugins.length + ' 个插件，其余不动；' : '会用这个包整份替换现在的插件；') + 'dsh 重启约半分钟，所有人的页面会短暂断开，正在生成的回答会断。')
     $('discard').onclick = async () => { try { st = await call('/api/staged/discard', { method: 'POST' }); render() } catch (e) { alert(e.message) } }
   }
-  const pv = st.previous
+  const pv = st.previous, ud = st.undo
+  const packText = (r) => r.plugins ? r.plugins.join('、') : r.pluginCount ? '全部插件（' + r.pluginCount + ' 个）' : ''
+  const undoText = ud ? (ud.by ?? '（不知道是谁）') + (ud.at ? ' 在 ' + when(ud.at) : '') + ' 装上的 ' + (ud.pack ?? '那一份') + (packText(ud) ? '：' + packText(ud) : '') : ''
+  $('history').innerHTML = '<tr><th>时间</th><th>操作人</th><th>操作</th><th>包和插件</th><th>结果</th></tr>' + ((st.history ?? []).length ? st.history.map((h) => '<tr><td>' + esc(when(h.at)) + '</td><td>' + esc(h.by ?? '') + '</td><td>' + (h.action === 'rollback' ? '退回（撤掉右边这一份）' : '安装') + '</td><td><span class="mono">' + esc(h.pack ?? '') + '</span>' + (packText(h) ? '<br>' + esc(packText(h)) : '') + '</td><td>' + (h.ok ? '<span class="tag add">成功</span>' : '<span class="tag del">失败</span> ' + esc(h.message ?? '')) + '</td></tr>').join('') : '<tr><td colspan="5" class="dim">还没有记录</td></tr>')
   $('prev').innerHTML = pv
-    ? '<p>上一次安装之前的那一份还留着' + (pv.name ? '（' + esc(pv.name) + '）' : '（最初装的那一份）') + '，新装的有问题可以退回去。</p><div class="row"><button class="danger" id="rollback"' + (locked ? ' disabled' : '') + '>退回上一份（dsh 会重启）</button></div>'
+    ? '<p>上一次安装之前的那一份还留着' + (pv.name ? '（' + esc(pv.name) + '）' : '（最初装的那一份）') + '，新装的有问题可以退回去。</p>' + (ud ? '<p><b>现在点退回，撤掉的是：' + esc(undoText) + '</b></p>' : '') + '<div class="row"><button class="danger" id="rollback"' + (locked ? ' disabled' : '') + '>退回上一份（dsh 会重启）</button></div>'
     : st.previousLocked ? '<p class="dim">上一份还留着，但上一次装上的不是只含业务插件的包，退回要找管理员。</p>'
     : '<p class="dim">没有上一份。装过一次以后，这里可以退回安装之前的那一份。</p>'
-  if (pv) $('rollback').onclick = () => act('rollback', '确认退回上一份？\n\ndsh 重启约半分钟，所有人的页面会短暂断开。')
+  if (pv) $('rollback').onclick = () => act('rollback', '确认退回上一份？\n\n' + (ud ? '会撤掉：' + undoText + '\n' + (ud.by && st.account && ud.by !== st.account ? '注意：这一份不是你装的。\n' : '') + '\n' : '') + 'dsh 重启约半分钟，所有人的页面会短暂断开。')
 }
 async function refresh() {
   try { st = await call('/api/status'); if (waitingRestart && !st.pending) waitingRestart = false; $('tick').textContent = ''; render() }

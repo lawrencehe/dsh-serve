@@ -16,7 +16,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -127,10 +127,20 @@ export function apply(ctx, config = {}) {
   const warn = (what, e) => console.error('plugin-pack: ' + what, e?.message ?? e)
   let disposed = false, busy = null            // busy：正在做的大动作（打包 / 校验），同一时间只做一个
 
+  // 页面上「更新记录」用的：最近几次安装、退回的结果。启动时从操作记录文件的末尾读回来，之后每记一条跟着加
+  const historyMax = Number(config.historyMax ?? 30)
+  const history = []
+  try {
+    const size = statSync(logFile).size, want = Math.min(size, 512 * 1024), buf = Buffer.alloc(want)
+    const fd = openSync(logFile, 'r'); try { readSync(fd, buf, 0, want, size - want) } finally { closeSync(fd) }
+    for (const line of buf.toString().split('\n')) { if (!line.includes('"event":"result"')) continue; try { history.push(JSON.parse(line)) } catch { /* 截断的第一行 */ } }
+    history.splice(0, Math.max(0, history.length - historyMax))
+  } catch (e) { if (e?.code !== 'ENOENT') warn('history', e) }
   const audit = (event, who, detail = {}) => {
     const record = { ts: new Date().toISOString(), instance, event, by: who ?? null, ...detail }
     const line = JSON.stringify(record) + '\n'
     try { ctx.emit?.(AUDIT_EVENT, record) } catch (e) { warn('emit', e) }
+    if (event === 'result') { history.push(record); if (history.length > historyMax) history.splice(0, history.length - historyMax) }
     mkdir(dirname(logFile), { recursive: true }).then(() => appendFile(logFile, line, { mode: 0o640 })).catch((e) => warn('audit', e))
   }
   const header = (req, k) => { const v = req.headers?.[k]; return Array.isArray(v) ? v[0] : v }
@@ -174,7 +184,7 @@ export function apply(ctx, config = {}) {
     try {
       const s = state()
       if (!s.trial) return
-      update((st) => { st.last = { action: st.trial.action, ok: true, at: new Date().toISOString(), by: st.trial.by ?? null, ...packBrief(st.current), message: '已装上并确认 dsh 正常启动' }; st.trial = null; st.lock = null })
+      update((st) => { st.last = { action: st.trial.action, ok: true, at: new Date().toISOString(), by: st.trial.by ?? null, ...packBrief(st.current), message: '已装上并确认 dsh 正常启动' }; if (st.current) st.current = { ...st.current, installedBy: st.trial.by ?? null, installedAt: st.last.at }; st.trial = null; st.lock = null })
       audit('confirmed', s.trial.by, { pack: s.current?.name ?? null })
       reportLast()
     } catch (e) { warn('confirm', e) }
@@ -367,13 +377,16 @@ export function apply(ctx, config = {}) {
       export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at, plugins: exported.plugins ?? null },
       current: s.current ?? null, previous: hasPrev() ? (s.previous ?? { name: null }) : null,
       staged: s.staged ?? null, pending: s.pending ?? null, trial: s.trial ?? null, last: s.last ?? null,
+      // 点退回会撤掉的那一次安装：现在装着的这一份是谁、什么时候装上的、有哪些插件（不一定是点退回的人自己装的）
+      undo: hasPrev() && s.current ? { ...packBrief(s.current), by: s.current.installedBy ?? s.current.by ?? null, at: s.current.installedAt ?? null } : null,
+      history: [...history].reverse(),
     }
     if (admin) return full
     // 名单外的账号：不列管理员才能打包的插件；别人生成的含这些插件的包不给看。
     // 已上传的包只在它只含业务插件时给看（它能装）；上一份只在现在装着的是这样的包时给看（它能退）。看不到但其实有的，用 stagedHidden / previousLocked 标出来
     const seeStaged = othersInstall && openRecord(s.staged), seePrev = othersInstall && openRecord(s.current)
     return { ...full, plugins: full.plugins.filter((p) => !adminOnlyName(p.name, adminOnly)), export: openExport(exported) ? full.export : null,
-      staged: seeStaged ? full.staged : null, stagedHidden: !!s.staged && !seeStaged, previous: seePrev ? full.previous : null, previousLocked: !!full.previous && !seePrev }
+      staged: seeStaged ? full.staged : null, stagedHidden: !!s.staged && !seeStaged, previous: seePrev ? full.previous : null, previousLocked: !!full.previous && !seePrev, undo: seePrev ? full.undo : null }
   }
   async function handler(req, res) {
     try {
