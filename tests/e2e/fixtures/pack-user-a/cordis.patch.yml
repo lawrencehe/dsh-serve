@@ -1,0 +1,3 @@
+- insert:
+    - id: e2e-pack-user-a
+      name: '@dsh-serve/e2e-pack-user-a'

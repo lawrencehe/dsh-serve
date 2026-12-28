@@ -26,8 +26,10 @@ progress{width:260px;height:10px}p{margin:4px 0}
 <table id="plugins"></table></section>
 
 <section class="card"><h2>生成离线包</h2>
-<p class="dim">把上面这张表里的全部插件（连同它们的依赖）原样打成一个包。在能联网、已经把插件装好并验证过的环境上做。</p>
-<div class="row"><button class="main" id="export">生成离线包</button><span id="exportState"></span></div></section>
+<p class="dim">在能联网、已经把插件装好并验证过的环境上做。两种：</p>
+<p class="dim">· <b>只生成勾选的插件</b>：在上面的表里勾选，每个插件带上它自己用到的依赖。装到别的环境时只换这几个插件，其余不动；依赖和那边已有的版本不同时两份都保留、各用各的。</p>
+<p class="dim">· <b>全部插件</b>：把上面整张表原样打成一个包，装到别的环境时整份替换。</p>
+<div class="row"><button class="main" id="exportPicked" disabled>只生成勾选的插件</button><button id="export">生成离线包（全部插件）</button><span id="exportState"></span></div></section>
 
 <section class="card" id="installCard"><h2>上传并安装</h2>
 <p class="dim">在不能联网的环境上做：上传别处生成的离线包，校验通过后安装。安装是<b>整份替换</b>上面的插件（这里的站点配置保留），dsh 会重启约半分钟，正在生成的回答会断。</p>
@@ -44,6 +46,7 @@ const mb = (n) => n == null ? '' : (n / 1048576).toFixed(1) + ' MB'
 const when = (t) => t ? new Date(t).toLocaleString() : ''
 const HEAD = { 'x-dsh-serve-plugin-pack': '1' }
 let st = null, waitingRestart = false, uploading = false, lastExportId = null
+const picked = new Set()
 
 async function call(path, opts = {}) {
   const r = await fetch(base + path, { ...opts, headers: { ...(opts.method === 'POST' ? HEAD : {}), ...(opts.headers ?? {}) } })
@@ -53,7 +56,8 @@ async function call(path, opts = {}) {
 }
 const src = (p) => p.commit ? '<span class="mono">' + esc(p.commit.slice(0, 12)) + '</span>' : '<span class="mono dim">' + esc(p.spec.length > 70 ? '…' + p.spec.slice(-68) : p.spec) + '</span>'
 function pluginTable(list) {
-  return '<tr><th>插件</th><th>版本</th><th>来源</th></tr>' + (list.length ? list.map((p) => '<tr><td class="mono">' + esc(p.name) + '</td><td>' + esc(p.version ?? '没装上') + '</td><td>' + src(p) + '</td></tr>').join('') : '<tr><td colspan="3" class="dim">没有装插件</td></tr>')
+  for (const n of [...picked]) if (!list.some((p) => p.name === n)) picked.delete(n)
+  return '<tr><th></th><th>插件</th><th>版本</th><th>来源</th></tr>' + (list.length ? list.map((p) => '<tr><td><input type="checkbox" class="pick" value="' + esc(p.name) + '"' + (picked.has(p.name) ? ' checked' : '') + (p.version ? '' : ' disabled') + '></td><td class="mono">' + esc(p.name) + '</td><td>' + esc(p.version ?? '没装上') + '</td><td>' + src(p) + '</td></tr>').join('') : '<tr><td colspan="4" class="dim">没有装插件</td></tr>')
 }
 function diffTable(now, next) {
   const a = new Map(now.map((p) => [p.name, p])), b = new Map(next.map((p) => [p.name, p]))
@@ -70,6 +74,9 @@ function render() {
   if (!st) return
   $('env').textContent = '实例 ' + st.instance + ' · dsh ' + (st.dshVersion ?? '未知') + ' · Node ' + st.node + ' · ' + st.platform + '/' + st.arch
   $('plugins').innerHTML = pluginTable(st.plugins)
+  for (const box of document.querySelectorAll('input.pick')) box.onchange = () => { if (box.checked) picked.add(box.value); else picked.delete(box.value); $('exportPicked').disabled = !!st.busy || picked.size === 0; $('exportPicked').textContent = picked.size ? '只生成勾选的 ' + picked.size + ' 个插件' : '只生成勾选的插件' }
+  $('exportPicked').disabled = !!st.busy || picked.size === 0
+  $('exportPicked').textContent = picked.size ? '只生成勾选的 ' + picked.size + ' 个插件' : '只生成勾选的插件'
   let banner = ''
   if (waitingRestart || st.pending) banner = '<div class="banner wait">' + (st.pending?.action === 'rollback' ? '正在退回上一份' : '正在安装') + '：dsh 重启中，这个页面会自己恢复，不用刷新。</div>'
   else if (st.trial) banner = '<div class="banner wait">新的插件包已经换上，正在确认 dsh 正常启动（几十秒）。这段时间不要重启。</div>'
@@ -79,7 +86,7 @@ function render() {
   $('export').disabled = !!st.busy
   $('exportState').innerHTML = !ex ? '' : ex.status === 'building' ? '打包中……（几十秒到几分钟，看插件多少）'
     : ex.status === 'failed' ? '<span style="color:var(--red)">失败：' + esc(ex.error) + '</span>'
-    : '<a href="' + base + '/api/export/download?id=' + encodeURIComponent(ex.id) + '"><b>下载 ' + esc(ex.name) + '</b></a>　' + mb(ex.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(ex.sha256) + '</span>　<span class="dim">' + esc(when(ex.at)) + (ex.by ? ' ' + esc(ex.by) : '') + '</span>'
+    : '<a href="' + base + '/api/export/download?id=' + encodeURIComponent(ex.id) + '"><b>下载 ' + esc(ex.name) + '</b></a>　' + (ex.plugins ? '只含 ' + ex.plugins.length + ' 个插件：' + esc(ex.plugins.join('、')) : '全部插件') + '　' + mb(ex.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(ex.sha256) + '</span>　<span class="dim">' + esc(when(ex.at)) + (ex.by ? ' ' + esc(ex.by) : '') + '</span>'
   if (ex?.status === 'ready' && lastExportId === ex.id) { lastExportId = null; location.href = base + '/api/export/download?id=' + encodeURIComponent(ex.id) }
   $('installCard').classList.toggle('hide', !st.installEnabled)
   $('prevCard').classList.toggle('hide', !st.installEnabled)
@@ -91,9 +98,12 @@ function render() {
     const m = sg.manifest
     $('staged').innerHTML = '<p style="margin-top:10px"><b>已上传：' + esc(sg.name) + '</b>　' + mb(sg.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(sg.sha256) + '</span>' + (sg.shaChecked ? '（和文件名里的一致）' : '（文件名里没有校验值，请和生成那边显示的对一下）') + '</p>'
       + '<p class="dim">生成于 ' + esc(when(m.createdAt)) + '，实例 ' + esc(m.instance) + (m.createdBy ? '，' + esc(m.createdBy) : '') + '；上传 ' + esc(when(sg.at)) + (sg.by ? '，' + esc(sg.by) : '') + '</p>'
-      + diffTable(st.plugins, m.plugins)
+      + (sg.kind === 'plugins'
+        ? '<p><b>这个包只含 ' + m.plugins.length + ' 个插件</b>，安装时只换它们，其余插件不动。带来的依赖放在各插件自己的目录里，不动这里共用的那一份：' + m.plugins.map((p) => esc(p.name) + '（' + (p.bundled?.length ? p.bundled.map((d) => esc(d.name) + ' ' + esc(d.version)).join('、') : '没有依赖') + '）').join('；') + '</p>'
+        : '<p><b>这个包是全部插件</b>，安装时整份替换。</p>')
+      + diffTable(st.plugins, sg.kind === 'plugins' ? sg.after : m.plugins)
       + '<div class="row"><button class="main" id="install"' + (locked ? ' disabled' : '') + '>安装（dsh 会重启）</button><button id="discard"' + (locked ? ' disabled' : '') + '>放弃这个包</button></div>'
-    $('install').onclick = () => act('install', '确认安装？\n\n会用这个包整份替换现在的插件，dsh 重启约半分钟，所有人的页面会短暂断开，正在生成的回答会断。')
+    $('install').onclick = () => act('install', '确认安装？\n\n' + (sg.kind === 'plugins' ? '会换掉（或加上）包里的 ' + m.plugins.length + ' 个插件，其余不动；' : '会用这个包整份替换现在的插件；') + 'dsh 重启约半分钟，所有人的页面会短暂断开，正在生成的回答会断。')
     $('discard').onclick = async () => { try { st = await call('/api/staged/discard', { method: 'POST' }); render() } catch (e) { alert(e.message) } }
   }
   const pv = st.previous
@@ -111,7 +121,9 @@ async function act(action, question) {
   try { const r = await call('/api/' + action, { method: 'POST' }); st = r; waitingRestart = !!r.restarting; render(); if (!r.restarting) alert('已记下，dsh 下次重启时生效（这个环境没有开自动重启）。') }
   catch (e) { alert(e.message) }
 }
-$('export').onclick = async () => { try { st = await call('/api/export', { method: 'POST' }); lastExportId = st.export.id; render() } catch (e) { alert(e.message) } }
+const startExport = async (plugins) => { try { st = await call('/api/export', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(plugins ? { plugins } : {}) }); lastExportId = st.export.id; render() } catch (e) { alert(e.message) } }
+$('export').onclick = () => startExport(null)
+$('exportPicked').onclick = () => startExport([...picked])
 $('upload').onclick = async () => {
   const f = $('file').files[0]
   if (!f) return alert('先选文件')

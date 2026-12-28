@@ -1,0 +1,112 @@
+// 按插件生成：要带走哪些依赖、bundles 插在哪、配置层引用了谁（lib/partial.mjs）
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { closureOf, insertBundle, patchRefs, resolveFrom } from '../lib/partial.mjs'
+
+function tree(files) {
+  const web = mkdtempSync(join(tmpdir(), 'plugin-pack-partial-'))
+  for (const [f, v] of Object.entries(files)) { mkdirSync(dirname(join(web, f)), { recursive: true }); writeFileSync(join(web, f), typeof v === 'string' ? v : JSON.stringify(v)) }
+  return { web, nm: (p) => join(web, 'node_modules', p), done: () => rmSync(web, { recursive: true, force: true }) }
+}
+const pkg = (name, version, more = {}) => ({ name, version, ...more })
+const P = '@x/dsh-plugin-a'
+
+test('零依赖的插件：什么都不用带', () => {
+  const t = tree({ ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0') })
+  assert.deepEqual(closureOf(t.nm(P), t.web), { copies: [], peers: [], requires: [], missing: [] })
+  t.done()
+})
+
+test('装在共用位置的依赖和它的依赖都带走，带上版本', () => {
+  const t = tree({
+    ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { lib: '^1' } }),
+    'node_modules/lib/package.json': pkg('lib', '1.2.0', { dependencies: { deep: '*' }, optionalDependencies: { 'lib-linux': '*', 'lib-win': '*' } }),
+    'node_modules/deep/package.json': pkg('deep', '3.0.0'),
+    'node_modules/lib-linux/package.json': pkg('lib-linux', '1.2.0'),
+    'node_modules/unrelated/package.json': pkg('unrelated', '9.9.9'),
+  })
+  const c = closureOf(t.nm(P), t.web)
+  assert.deepEqual(c.copies.map((x) => x.name + '@' + x.version).sort(), ['deep@3.0.0', 'lib-linux@1.2.0', 'lib@1.2.0'])
+  assert.deepEqual(c.missing, [])                              // 没装上的可选依赖（lib-win）不算缺
+  assert.equal(c.copies.find((x) => x.name === 'lib').from, t.nm('lib'))
+  t.done()
+})
+
+test('已经在插件自己目录里的依赖不重复带；它再往外要的仍然带', () => {
+  const t = tree({
+    ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { lib: '^2' } }),
+    ['node_modules/' + P + '/node_modules/lib/package.json']: pkg('lib', '2.0.0', { dependencies: { deep: '*' } }),
+    'node_modules/lib/package.json': pkg('lib', '1.0.0'),        // 共用位置是别的版本，不该被带走
+    'node_modules/deep/package.json': pkg('deep', '3.0.0'),
+  })
+  assert.deepEqual(closureOf(t.nm(P), t.web).copies.map((x) => x.name + '@' + x.version), ['deep@3.0.0'])
+  t.done()
+})
+
+test('依赖自己目录里还套着另一个版本：跟着那个依赖整目录走，不单独列', () => {
+  const t = tree({
+    ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { a: '*', b: '*' } }),
+    'node_modules/a/package.json': pkg('a', '1.0.0', { dependencies: { b: '^1' } }),
+    'node_modules/a/node_modules/b/package.json': pkg('b', '1.0.0'),
+    'node_modules/b/package.json': pkg('b', '2.0.0'),
+  })
+  assert.deepEqual(closureOf(t.nm(P), t.web).copies.map((x) => x.name + '@' + x.version).sort(), ['a@1.0.0', 'b@2.0.0'])
+  t.done()
+})
+
+test('插件自带一个版本、它的依赖要用共用位置的另一个版本：后者放进那个依赖自己的目录里，两份都在', () => {
+  const t = tree({
+    ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { lib: '^2', a: '*' } }),
+    ['node_modules/' + P + '/node_modules/lib/package.json']: pkg('lib', '2.0.0'),
+    'node_modules/a/package.json': pkg('a', '1.0.0', { dependencies: { lib: '^1' } }),
+    'node_modules/lib/package.json': pkg('lib', '1.0.0'),
+  })
+  const c = closureOf(t.nm(P), t.web)
+  assert.deepEqual(c.copies.map((x) => x.dest + ' ' + x.name + '@' + x.version).sort(), ['node_modules/a a@1.0.0', 'node_modules/a/node_modules/lib lib@1.0.0'])
+  t.done()
+})
+
+test('dsh 自己的包不带；peer 不带、记下来；依赖里的别的插件不带、记下来；缺的依赖报出来', () => {
+  const t = tree({
+    ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { '@deepseek-ai/dsh-tools': '*', '@x/dsh-plugin-b': '*', gone: '*', lib: '*' }, peerDependencies: { '@deepseek-ai/cordis': '*', zod: '*' } }),
+    'node_modules/@deepseek-ai/dsh-tools/package.json': pkg('@deepseek-ai/dsh-tools', '0.4.0'),
+    'node_modules/@x/dsh-plugin-b/package.json': pkg('@x/dsh-plugin-b', '1.0.0'),
+    'node_modules/lib/package.json': pkg('lib', '1.0.0', { peerDependencies: { react: '*' } }),
+    'node_modules/zod/package.json': pkg('zod', '4.0.0'),
+  })
+  const c = closureOf(t.nm(P), t.web, new Set(['@x/dsh-plugin-b']))
+  assert.deepEqual(c.copies.map((x) => x.name), ['lib'])
+  assert.deepEqual(c.peers.sort(), ['react', 'zod'])
+  assert.deepEqual(c.requires, ['@x/dsh-plugin-b'])
+  assert.equal(c.missing.length, 1); assert.match(c.missing[0], /^gone/)
+  t.done()
+})
+
+test('找模块最远只到 profile 目录，不会跑到外面', () => {
+  const t = tree({ ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0') })
+  mkdirSync(join(t.web, '..', 'node_modules-outside-probe'), { recursive: true })
+  assert.equal(resolveFrom(t.nm(P), 'definitely-not-installed-anywhere', t.web), null)
+  rmSync(join(t.web, '..', 'node_modules-outside-probe'), { recursive: true, force: true })
+  t.done()
+})
+
+test('bundles 的位置按生成那边的顺序', () => {
+  const order = ['base', 'ot', 'ops', 'tasks', 'entry']
+  assert.deepEqual(insertBundle(['base', 'ot', 'entry'], 'ops', order), ['base', 'ot', 'ops', 'entry'])       // 排在它前面的最后一个之后
+  assert.deepEqual(insertBundle(['entry'], 'ot', order), ['ot', 'entry'])                                      // 前面的都没有：排在后面的第一个之前
+  assert.deepEqual(insertBundle(['base', 'other'], 'entry', order), ['base', 'entry', 'other'])
+  assert.deepEqual(insertBundle(['zzz'], 'ops', order), ['zzz', 'ops'])                                        // 都对不上：放最后
+  assert.deepEqual(insertBundle(['base', 'ops'], 'ops', order), ['base', 'ops'])                               // 已经有：不动
+  assert.deepEqual(insertBundle(['a'], 'new', []), ['a', 'new'])
+})
+
+test('配置层里引用的别的包', () => {
+  const text = [
+    '- insert:', "    - id: x", "      name: '@x/dsh-plugin-a'", '    - id: y', '      name: "@x/dsh-plugin-b/plugins/tool.mjs"   # 注释',
+    "    - name: '@deepseek-ai/dsh-agent-preset'", '    - name: cordis:include', '    - name: 显示 名称', '    - name: plain', '    - name: bare-pkg/sub.js',
+  ].join('\n')
+  assert.deepEqual(patchRefs(text).sort(), ['@x/dsh-plugin-a', '@x/dsh-plugin-b', 'bare-pkg'])
+})

@@ -3,7 +3,9 @@
  *
  * 解决的问题：目标环境不能联网时，在工作台网页上装不了插件（dsh 的插件管理器每装一个都要向 npm 源核对全部依赖）。
  * 做法：不在目标环境上装，而是把一个能联网的环境里**已经装好**的插件目录原样打包，拿到目标环境换上。
- *   - 生成：把 profile 目录（node_modules、package.json、锁文件）和 local-plugins 打成一个 tar.gz，带一份清单。站点配置不进包。
+ *   - 生成：两种。全部插件——把 profile 目录（node_modules、package.json、锁文件）和 local-plugins 打成一个 tar.gz；
+ *     按插件——只打勾选的插件，每个带着它自己用到的依赖（放在它自己的 node_modules 里，见 lib/partial.mjs）。都带一份清单，站点配置不进包。
+ *     按插件的包装上时，在现有插件目录的副本上换掉这几个插件，再和整份的包走同一条路换上去。
  *   - 上传：分片收下，校验（校验值、清单、dsh 版本、路径），解到暂存目录。
  *   - 安装 / 退回：只记一个「等着生效」的标记，然后让 dsh 退出；容器重新拉起时由 lib/apply.mjs 在 dsh 启动前把目录换好。
  *   - 确认：换上以后本插件起来并等过 confirmDelayMs，才算装成；没等到就又重启的，apply.mjs 自动换回上一份。
@@ -11,17 +13,19 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { DOT, KEEP, readState, rootsOf, stateFileOf, writeState } from './apply.mjs'
+import { closureOf, insertBundle, patchRefs } from './partial.mjs'
 
 export const name = 'dsh-serve-plugin-pack'
 const PAGE = new URL('./page.html', import.meta.url)
 const SELF = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-const FORMAT = 1
+const FORMAT = 1            // 整份：包里是 web/ 和 local-plugins/，安装时整份替换
+const FORMAT_PLUGINS = 2    // 按插件：包里是 plugins/<包名>/（带着它自己的依赖），安装时只换这几个，其余不动
 const HEADER = 'x-dsh-serve-plugin-pack'
 const PACK_NAME = /^[A-Za-z0-9._-]{1,120}\.tar\.gz$/
 
@@ -56,21 +60,25 @@ export function listPlugins(webDir) {
   }).sort((a, b) => a.name.localeCompare(b.name))
 }
 
-/** 包里的路径只能在这三处，不能有 .. 和绝对路径 */
-export function badEntry(path) {
+/** 包里的路径只能在规定的几处（整份：web/、local-plugins/；按插件：plugins/），不能有 .. 和绝对路径 */
+export function badEntry(path, format = FORMAT) {
   const p = String(path)
   if (p.startsWith('/') || p.split('/').includes('..')) return true
-  return !(p === 'manifest.json' || p === 'web' || p.startsWith('web/') || p === 'local-plugins' || p.startsWith('local-plugins/'))
+  if (p === 'manifest.json') return false
+  const tops = format === FORMAT_PLUGINS ? ['plugins'] : ['web', 'local-plugins']
+  return !tops.some((t) => p === t || p.startsWith(t + '/'))
 }
 
 /** 清单和当前环境对不对得上；返回不能装的原因，能装返回 null */
 export function manifestProblem(manifest, here) {
-  if (!manifest || manifest.format !== FORMAT) return '不是本功能生成的包，或格式版本不对（要 ' + FORMAT + '）'
+  if (!manifest || ![FORMAT, FORMAT_PLUGINS].includes(manifest.format)) return '不是本功能生成的包，或这个版本的插件不认识它的格式（' + manifest?.format + '）'
   if (!here.dshVersion || !manifest.dshVersion) return '读不到 dsh 版本，不能确认包和这里是否一致'
   if (manifest.dshVersion !== here.dshVersion) return '包是在 dsh ' + manifest.dshVersion + ' 上生成的，这里是 ' + here.dshVersion + '，版本必须一致'
   if (manifest.platform !== here.platform || manifest.arch !== here.arch) return '包是 ' + manifest.platform + '/' + manifest.arch + ' 的，这里是 ' + here.platform + '/' + here.arch
   if (String(manifest.node).split('.')[0] !== String(here.node).split('.')[0]) return '包是在 Node ' + manifest.node + ' 上生成的，这里是 ' + here.node + '，大版本必须一致'
-  if (!Array.isArray(manifest.plugins) || !manifest.plugins.some((p) => p.name === SELF.name && p.version)) return '包里没有装 ' + SELF.name + '：换上以后这个页面就没了，没法再安装或退回'
+  if (!Array.isArray(manifest.plugins) || !manifest.plugins.length) return '包里没有插件'
+  if (manifest.format === FORMAT_PLUGINS) return manifest.plugins.every((p) => /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/.test(String(p.name)) && p.version) ? null : '清单里的插件名或版本不对'
+  if (!manifest.plugins.some((p) => p.name === SELF.name && p.version)) return '包里没有装 ' + SELF.name + '：换上以后这个页面就没了，没法再安装或退回'
   return null
 }
 
@@ -147,22 +155,39 @@ export function apply(ctx, config = {}) {
       const plugins = listPlugins(web.dir)
       const missing = plugins.filter((p) => !p.version).map((p) => p.name)
       if (missing.length) throw new Error('这些插件在 package.json 里有、但没有装上：' + missing.join('、') + '。先在工作台把它们装好或卸掉')
-      const excluded = [...KEEP.web.map((n) => 'web/' + n), ...KEEP['local-plugins'].map((n) => 'local-plugins/' + n)]
-      const manifest = { format: FORMAT, createdAt: job.at, createdBy: job.by, instance, ...here, plugins, excluded }
+      let manifest, args
+      if (job.plugins) {
+        // 按插件：每个插件一个目录，它要用的依赖拷进它自己的 node_modules（lib/partial.mjs），不依赖目标环境共用的那一份
+        const bundleOrder = JSON.parse(readFileSync(join(web.dir, 'package.json'), 'utf8')).dsh?.profile?.bundles ?? []
+        const picked = []
+        for (const name of job.plugins) {
+          const from = join(web.dir, 'node_modules', name), to = join(tmp, 'plugins', name)
+          const c = closureOf(from, web.dir, new Set(plugins.map((p) => p.name).filter((n) => n !== name)))
+          if (c.missing.length) throw new Error(name + ' 的依赖没有装全：' + c.missing.join('、'))
+          cpSync(from, to, { recursive: true, verbatimSymlinks: true })
+          for (const x of c.copies) cpSync(x.from, join(to, x.dest), { recursive: true, verbatimSymlinks: true })
+          picked.push({ ...plugins.find((p) => p.name === name), bundle: bundleOrder.includes(name), bundled: c.copies.map((x) => ({ name: x.name, version: x.version, dest: x.dest })), peers: c.peers, requires: c.requires })
+        }
+        manifest = { format: FORMAT_PLUGINS, createdAt: job.at, createdBy: job.by, instance, ...here, plugins: picked, bundleOrder }
+        args = ['-czf', part, '-C', tmp, 'manifest.json', 'plugins']
+      } else {
+        const excluded = [...KEEP.web.map((n) => 'web/' + n), ...KEEP['local-plugins'].map((n) => 'local-plugins/' + n)]
+        manifest = { format: FORMAT, createdAt: job.at, createdBy: job.by, instance, ...here, plugins, excluded }
+        // 成员名固定是 web/ 和 local-plugins/；排除项按成员名从头匹配（GNU tar）
+        args = ['-czf', part, '--anchored', ...excluded.map((e) => '--exclude=' + e), '-C', tmp, 'manifest.json', '-C', dirname(web.dir)]
+        if (profile !== 'web') args.push('--transform=s,^' + profile.replace(/[.,\\]/g, '\\$&') + ',web,')
+        args.push(profile)
+        if (existsSync(local.dir)) args.push('-C', dirname(local.dir), 'local-plugins')
+      }
       await writeFile(join(tmp, 'manifest.json'), JSON.stringify(manifest, null, 1))
-      // 成员名固定是 web/ 和 local-plugins/；排除项按成员名从头匹配（GNU tar）
-      const args = ['-czf', part, '--anchored', ...excluded.map((e) => '--exclude=' + e), '-C', tmp, 'manifest.json', '-C', dirname(web.dir)]
-      if (profile !== 'web') args.push('--transform=s,^' + profile.replace(/[.,\\]/g, '\\$&') + ',web,')
-      args.push(profile)
-      if (existsSync(local.dir)) args.push('-C', dirname(local.dir), 'local-plugins')
       const r = await run('tar', args)
       if (r.code !== 0) throw new Error(r.code === 1 ? '打包时目录里的文件在变（是不是有人正在装插件？），请稍后重试。' + r.stderr.slice(-300) : 'tar 失败（' + r.code + '）：' + r.stderr.slice(-300))
       const sha256 = await sha256Of(part), size = (await stat(part)).size
-      const fileName = 'dsh-plugin-pack-' + stamp(new Date(job.at)) + '-' + sha256.slice(0, 8) + '.tar.gz'
+      const fileName = (job.plugins ? 'dsh-plugins-' : 'dsh-plugin-pack-') + stamp(new Date(job.at)) + '-' + sha256.slice(0, 8) + '.tar.gz'
       for (const f of readdirSync(exportDir)) if (f.endsWith('.tar.gz')) rmSync(join(exportDir, f), { force: true })   // 只留最新的一个
       await rename(part, join(exportDir, fileName))
       Object.assign(job, { status: 'ready', name: fileName, file: join(exportDir, fileName), size, sha256, manifest })
-      audit('export', job.by, { name: fileName, size, sha256, plugins: plugins.length })
+      audit('export', job.by, { name: fileName, size, sha256, plugins: job.plugins ?? plugins.length })
     } catch (e) {
       Object.assign(job, { status: 'failed', error: String(e?.message ?? e) })
       audit('export-failed', job.by, { error: job.error })
@@ -174,6 +199,9 @@ export function apply(ctx, config = {}) {
   const uploadDir = join(workDir, 'upload')
   const uploads = new Map()                    // id -> { name, size, file, by, at }
   function dropStaged() { for (const r of roots) { rmSync(join(r.dir, DOT, 'staged'), { recursive: true, force: true }); rmSync(join(r.dir, DOT, 'tmp'), { recursive: true, force: true }) } }
+  const fingerprint = () => { try { return createHash('sha256').update(readFileSync(join(web.dir, 'package.json'))).digest('hex') } catch { return null } }
+  const readJsonFile = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return null } }
+  const copyTree = (from, to, exclude) => run('sh', ['-c', 'tar -C "$1" --anchored ' + exclude.map((n) => "--exclude='./" + n + "'").join(' ') + ' -cf - . | tar -C "$2" -xf -', 'sh', from, to])
   async function verifyAndStage(up) {
     const size = (await stat(up.file)).size
     if (size !== up.size) throw new Error('只收到 ' + size + ' 字节，应为 ' + up.size + '，请重新上传')
@@ -183,14 +211,20 @@ export function apply(ctx, config = {}) {
     const listing = await run('tar', ['-tzf', up.file], { capture: 64 * 1024 * 1024 })
     if (listing.code !== 0 || listing.overflow) throw new Error('不是完整的 tar.gz：' + (listing.overflow ? '文件清单太长' : listing.stderr.slice(-200)))
     const names = listing.stdout.split('\n').filter(Boolean).map((n) => n.replace(/\/$/, ''))
-    const bad = names.find(badEntry)
-    if (bad !== undefined) throw new Error('包里有不该有的路径：' + bad.slice(0, 200))
-    if (!names.includes('manifest.json') || !names.includes('web/package.json')) throw new Error('包里缺 manifest.json 或 web/package.json，不是本功能生成的包')
+    if (!names.includes('manifest.json')) throw new Error('包里缺 manifest.json，不是本功能生成的包')
     const text = await run('tar', ['-xzOf', up.file, 'manifest.json'], { capture: 4 * 1024 * 1024 })
     let manifest
     try { manifest = JSON.parse(text.stdout) } catch { throw new Error('包里的 manifest.json 读不出来') }
+    const bad = names.find((n) => badEntry(n, manifest?.format === FORMAT_PLUGINS ? FORMAT_PLUGINS : FORMAT))
+    if (bad !== undefined) throw new Error('包里有不该有的路径：' + bad.slice(0, 200))
     const problem = manifestProblem(manifest, here)
     if (problem) throw new Error(problem)
+    const more = manifest.format === FORMAT_PLUGINS ? await stagePlugins(up, manifest) : await stageFull(up, names)
+    return { name: up.name, size, sha256, shaChecked: !!want, manifest, by: up.by, at: new Date().toISOString(), ...more }
+  }
+  /** 整份：解到暂存，安装时整份替换 */
+  async function stageFull(up, names) {
+    if (!names.includes('web/package.json')) throw new Error('包里缺 web/package.json，不是本功能生成的包')
     dropStaged()
     for (const r of roots) {
       const member = r.key === 'web' ? 'web' : 'local-plugins'
@@ -207,7 +241,60 @@ export function apply(ctx, config = {}) {
     const staged = listPlugins(join(web.dir, DOT, 'staged'))
     const lost = staged.filter((p) => !p.version).map((p) => p.name)
     if (lost.length) { dropStaged(); throw new Error('包里这些插件不完整：' + lost.join('、')) }
-    return { name: up.name, size, sha256, shaChecked: !!want, manifest, by: up.by, at: new Date().toISOString() }
+    return { kind: 'full' }
+  }
+  /**
+   * 按插件：把现在的插件目录原样拷一份，在副本上换掉（或加上）包里的这几个插件，副本就是暂存。
+   * 之后的安装、确认、退回和整份的完全一样（lib/apply.mjs），其余插件在副本里和现在一模一样。
+   */
+  async function stagePlugins(up, manifest) {
+    dropStaged()
+    const tmp = join(web.dir, DOT, 'tmp'), stagedWeb = join(tmp, 'web'), packDir = join(tmp, 'pack')
+    const giveUp = (message) => { dropStaged(); return new Error(message) }
+    await mkdir(stagedWeb, { recursive: true }); await mkdir(packDir, { recursive: true })
+    const baseFingerprint = fingerprint()
+    let r = await copyTree(web.dir, stagedWeb, KEEP.web)
+    if (r.code !== 0) throw giveUp('复制现在的插件目录失败（' + r.code + '）：' + r.stderr.slice(-300))
+    r = await run('tar', ['-xzf', up.file, '-C', packDir, '--no-same-owner', 'plugins'])
+    if (r.code !== 0) throw giveUp('解包失败（' + r.code + '）：' + r.stderr.slice(-300))
+    const profileFile = join(stagedWeb, 'package.json'), prof = readJsonFile(profileFile)
+    if (!prof) throw giveUp('这里的 package.json 读不出来')
+    prof.dependencies ??= {}; prof.dsh ??= {}; prof.dsh.profile ??= {}
+    let bundles = Array.isArray(prof.dsh.profile.bundles) ? prof.dsh.profile.bundles : []
+    for (const p of manifest.plugins) {
+      const from = join(packDir, 'plugins', p.name), got = readJsonFile(join(from, 'package.json'))
+      if (!got || got.name !== p.name || got.version !== p.version) throw giveUp('包里的 ' + p.name + ' 和清单对不上')
+      const to = join(stagedWeb, 'node_modules', p.name)
+      rmSync(to, { recursive: true, force: true }); mkdirSync(dirname(to), { recursive: true }); renameSync(from, to)
+      prof.dependencies[p.name] = p.spec || ('plugin-pack:' + p.version)
+      if (p.bundle) bundles = insertBundle(bundles, p.name, manifest.bundleOrder ?? [])
+    }
+    prof.dsh.profile.bundles = bundles
+    writeFileSync(profileFile, JSON.stringify(prof, null, 2) + '\n')
+    // 包里不带、要这里已经有的：依赖的别的插件、peer、配置层里引用的包
+    const has = (n) => existsSync(join(stagedWeb, 'node_modules', n, 'package.json'))
+    const problems = []
+    for (const p of manifest.plugins) {
+      for (const n of p.requires ?? []) if (!has(n)) problems.push(p.name + ' 要用插件 ' + n + '，这里没有装')
+      for (const n of p.peers ?? []) if (!has(n)) problems.push(p.name + ' 要用 ' + n + '（应由环境提供），这里没有')
+      const dir = join(stagedWeb, 'node_modules', p.name), patch = readJsonFile(join(dir, 'package.json'))?.dsh?.bundle?.patch
+      let refs = []
+      try { if (patch) refs = patchRefs(readFileSync(join(dir, patch), 'utf8')) } catch { /* 没有配置层 */ }
+      for (const n of refs) if (n !== p.name && !has(n)) problems.push(p.name + ' 的配置引用了 ' + n + '，这里没有装')
+    }
+    if (problems.length) throw giveUp([...new Set(problems)].join('；'))
+    const after = listPlugins(stagedWeb)
+    await rm(packDir, { recursive: true, force: true })
+    await rename(stagedWeb, join(web.dir, DOT, 'staged'))
+    await rm(tmp, { recursive: true, force: true })
+    if (existsSync(local.dir)) {                       // local-plugins 不变：也拷一份，换目录时两处一起换
+      const lt = join(local.dir, DOT, 'tmp')
+      await mkdir(lt, { recursive: true })
+      r = await copyTree(local.dir, lt, KEEP['local-plugins'])
+      if (r.code !== 0) throw giveUp('复制 local-plugins 失败（' + r.code + '）：' + r.stderr.slice(-300))
+      await rename(lt, join(local.dir, DOT, 'staged'))
+    }
+    return { kind: 'plugins', after, baseFingerprint }
   }
 
   // ---------- 重启 ----------
@@ -232,7 +319,7 @@ export function apply(ctx, config = {}) {
     return {
       instance, ...here, self: { name: SELF.name, version: SELF.version }, installEnabled, chunkBytes, maxPackBytes, busy,
       plugins: listPlugins(web.dir),
-      export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at },
+      export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at, plugins: exported.plugins ?? null },
       current: s.current ?? null, previous: hasPrev() ? (s.previous ?? { name: null }) : null,
       staged: s.staged ?? null, pending: s.pending ?? null, trial: s.trial ?? null, last: s.last ?? null,
     }
@@ -258,7 +345,14 @@ export function apply(ctx, config = {}) {
 
       if (path === '/api/export') {
         if (busy) return fail(res, 409, '正在' + busy + '，等它做完')
-        const job = exported = { id: stamp() + '-' + randomBytes(3).toString('hex'), status: 'building', by: who, at: new Date().toISOString() }
+        const body = await readJson(req)
+        const picked = Array.isArray(body.plugins) && body.plugins.length ? [...new Set(body.plugins.map(String))] : null
+        if (picked) {
+          const installed = new Set(listPlugins(web.dir).filter((p) => p.version).map((p) => p.name))
+          const unknown = picked.filter((n) => !installed.has(n))
+          if (unknown.length) return fail(res, 400, '这里没有装：' + unknown.join('、'))
+        }
+        const job = exported = { id: stamp() + '-' + randomBytes(3).toString('hex'), status: 'building', by: who, at: new Date().toISOString(), plugins: picked }
         busy = '生成离线包'
         build(job).finally(() => { busy = null })
         return send(res, 202, status())
@@ -306,6 +400,7 @@ export function apply(ctx, config = {}) {
           return send(res, 200, status())
         } catch (e) {
           audit('upload-rejected', who, { name: up.name, error: String(e?.message ?? e) })
+          if (!existsSync(join(web.dir, DOT, 'staged')) && state().staged) update((s) => { s.staged = null })   // 合并到一半才发现不行的，先前暂存的也已经清掉了
           return fail(res, 422, String(e?.message ?? e))
         } finally { busy = null; uploads.delete(id); await rm(up.file, { force: true }).catch(() => {}) }
       }
@@ -321,6 +416,8 @@ export function apply(ctx, config = {}) {
         if (s.pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
         if (action === 'install' && (!s.staged || !existsSync(join(web.dir, DOT, 'staged')))) return fail(res, 409, '还没有上传并通过校验的包')
         if (action === 'rollback' && !hasPrev()) return fail(res, 409, '没有上一份可退')
+        // 按插件的包是在「上传时的插件目录」的副本上合并的：之后这里又装过、卸过插件，照副本换上去会把那些改动冲掉
+        if (action === 'install' && s.staged.kind === 'plugins' && s.staged.baseFingerprint !== fingerprint()) return fail(res, 409, '上传之后这里装着的插件有变化，请放弃这个包重新上传')
         update((st) => { st.pending = { action, by: who, at: new Date().toISOString() } })
         audit(action, who, { pack: action === 'install' ? s.staged.name : (s.previous?.name ?? null) })
         const restarting = restartSoon(action, who)

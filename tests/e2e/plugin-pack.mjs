@@ -14,10 +14,23 @@ import { createEnv, ROOT, sleep, until } from './harness.mjs'
 const KEY = 'e2e-proxy-key-0123456789-0123456789-abcdef'
 const SECRET = 'site-secret-must-not-ship-8d1f'
 const EXTRA = '@dsh-serve/e2e-inspect', SELF = '@dsh-serve/dsh-plugin-plugin-pack'
+const USER_A = '@dsh-serve/e2e-pack-user-a', USER_B = '@dsh-serve/e2e-pack-user-b', LIB = '@dsh-serve/e2e-pack-lib'
 const cfg = (more = '') => '- id: dsh-serve-plugin-pack\n  config: {confirmDelayMs: 1500, restartDelayMs: 100, chunkBytes: 65536' + more + '}\n'
 let srcCfg = cfg()
-const src = await createEnv({ name: 'plugin-pack-src', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/inspect'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => srcCfg + '# ' + SECRET + '\n' })
-const dst = await createEnv({ name: 'plugin-pack-dst', plugins: ['proxy-auth', 'plugin-pack'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => cfg() + '# dst-site-config\n' })
+const src = await createEnv({ name: 'plugin-pack-src', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/inspect', '../tests/e2e/fixtures/pack-user-a'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => srcCfg + '# ' + SECRET + '\n' })
+const dst = await createEnv({ name: 'plugin-pack-dst', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/pack-user-b'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => cfg() + '# dst-site-config\n' })
+// 同一个包 LIB：src 的共用位置装 1.0.0（插件 A 用），dst 的共用位置装 2.0.0（插件 B 用）。等于 pnpm 把依赖装在共用位置的样子
+function putLib(env, version, user) {
+  const nm = join(env.dshHome, 'profiles/web/node_modules'), dir = join(nm, LIB)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: LIB, version, type: 'module', main: 'index.js' }))
+  writeFileSync(join(dir, 'index.js'), 'export const version = ' + JSON.stringify(version) + '\n')
+  const f = join(nm, user, 'package.json'), p = JSON.parse(readFileSync(f, 'utf8'))
+  writeFileSync(f, JSON.stringify({ ...p, dependencies: { [LIB]: version } }, null, 2))
+}
+putLib(src, '1.0.0', USER_A); putLib(dst, '2.0.0', USER_B)
+const libOf = async (env, x) => (await fetch(env.base + '/pack-user-' + x, { headers: { 'x-dsh-serve-proxy-auth': KEY, 'x-dsh-serve-user': 'e2e' } })).json()
+const sorted = (list) => [...list].sort()
 const { check, section } = src
 
 const login = { 'x-dsh-serve-proxy-auth': KEY, 'x-dsh-serve-user': encodeURIComponent('研发甲') }
@@ -169,7 +182,66 @@ try {
   const s6 = await until(async () => { const s = (await api(dst, '/api/status')).json; return !s.trial && s }, 15000, '确认')
   check('再启动：接着换完，装上并确认', /已换上/.test(resumed.stdout) && names(s6.plugins).includes(EXTRA) && s6.last?.ok === true, resumed.stdout + resumed.stderr + JSON.stringify(s6.last))
 
-  section('8 只开生成、不开安装的环境')
+  section('8 按插件生成：只带选中的插件和它自己的依赖；同一个包两边版本不同时两份都在、各用各的')
+  const back = await post(dst, '/api/rollback'); await restartLikeContainer(dst)
+  const o1 = (await api(dst, '/api/status')).json
+  check('先退回到最初那一份：这边有自己的插件 B，没有 A；B 用的是这里共用位置的 2.0.0', back.status === 202 && names(o1.plugins).includes(USER_B) && !names(o1.plugins).includes(USER_A) && (await libOf(dst, 'b')).version === '2.0.0', JSON.stringify(names(o1.plugins)))
+  check('生成那边插件 A 用的是 1.0.0', (await libOf(src, 'a')).version === '1.0.0')
+  check('勾了没装的插件：400', (await post(src, '/api/export', JSON.stringify({ plugins: ['@dsh-serve/e2e-not-installed'] }))).status === 400)
+  const pstart = await post(src, '/api/export', JSON.stringify({ plugins: [USER_A] }))
+  const pready = await until(async () => { const s = (await api(src, '/api/status')).json; return s.export.status !== 'building' && s }, 120000, '打包')
+  const partial = (await api(src, '/api/export/download?id=' + pready.export.id)).buf, partialName = pready.export.name
+  writeFileSync(join(scratch, 'partial.tar.gz'), partial)
+  const plist = tar(['-tzf', 'partial.tar.gz'], scratch).toString().split('\n')
+  check('只生成勾选的：包里只有插件 A 和它用到的依赖（放在 A 自己的目录里），没有别的插件', pstart.status === 202 && pready.export.status === 'ready' && partialName.startsWith('dsh-plugins-') && plist.includes('plugins/' + USER_A + '/index.js') && plist.includes('plugins/' + USER_A + '/node_modules/' + LIB + '/package.json') && !plist.some((n) => n.startsWith('web/') || n.includes('dsh-plugin-proxy-auth') || n.includes('e2e-inspect')), pready.export.error ?? partialName)
+  const pm = JSON.parse(tar(['-xzOf', 'partial.tar.gz', 'manifest.json'], scratch).toString())
+  check('清单标明是按插件的包，写了带着哪些依赖、什么版本', pm.format === 2 && pm.plugins.length === 1 && pm.plugins[0].name === USER_A && pm.plugins[0].bundle === true && JSON.stringify(pm.plugins[0].bundled.map((d) => d.name + '@' + d.version)) === JSON.stringify([LIB + '@1.0.0']), JSON.stringify(pm.plugins))
+  const pu = await upload(dst, partialName, partial)
+  check('上传：进暂存，装上以后只多出插件 A，其余和现在一样', pu.status === 200 && pu.json.staged?.kind === 'plugins' && JSON.stringify(sorted(names(pu.json.staged.after))) === JSON.stringify(sorted([...names(o1.plugins), USER_A])), pu.status + ' ' + JSON.stringify(pu.json?.error ?? names(pu.json?.staged?.after)))
+  const pinst = await post(dst, '/api/install'); const pre = await restartLikeContainer(dst)
+  const o2 = await until(async () => { const s = (await api(dst, '/api/status')).json; return !s.trial && s }, 15000, '确认')
+  check('安装、重启、确认，和整份的流程一样；原有插件一个不少', pinst.status === 202 && pre.exited && /已换上/.test(pre.apply) && o2.last?.ok === true && JSON.stringify(sorted(names(o2.plugins))) === JSON.stringify(sorted([...names(o1.plugins), USER_A])), JSON.stringify(o2.last))
+  const va = await libOf(dst, 'a'), vb = await libOf(dst, 'b')
+  check('同一个包两个版本都在、各用各的：A 用带来的 1.0.0，B 仍用这里原来的 2.0.0', va.version === '1.0.0' && vb.version === '2.0.0', JSON.stringify({ a: va, b: vb }))
+  const dnm = join(dst.dshHome, 'profiles/web/node_modules'), ver = (f) => JSON.parse(readFileSync(join(dnm, f, 'package.json'), 'utf8')).version
+  check('这里共用位置的那一份没被覆盖；带来的那一份在 A 自己的目录里', ver(LIB) === '2.0.0' && ver(USER_A + '/node_modules/' + LIB) === '1.0.0')
+  check('站点配置仍然保留', readFileSync(dst.patchFile, 'utf8').includes('dst-site-config'))
+  const pback = await post(dst, '/api/rollback'); await restartLikeContainer(dst)
+  const o3 = (await api(dst, '/api/status')).json
+  check('退回：只少了 A，B 仍然是 2.0.0', pback.status === 202 && JSON.stringify(sorted(names(o3.plugins))) === JSON.stringify(sorted(names(o1.plugins))) && (await libOf(dst, 'b')).version === '2.0.0', JSON.stringify(names(o3.plugins)))
+
+  section('9 按插件的包：装不了的情况')
+  const pu2 = await upload(dst, partialName, partial)
+  const profileFile = join(dst.dshHome, 'profiles/web/package.json'), profileText = readFileSync(profileFile, 'utf8')
+  writeFileSync(profileFile, profileText.replace(/\}\s*$/, ',"x-e2e-touched":true}\n'))             // 上传之后有人在这里装过、卸过插件
+  const stale = await post(dst, '/api/install')
+  check('上传之后这里装着的插件有变化：拒绝安装，没有重启', pu2.status === 200 && stale.status === 409 && /有变化/.test(stale.json.error) && (await api(dst, '/api/status')).json.pending === null, stale.status + ' ' + stale.json?.error)
+  writeFileSync(profileFile, profileText)
+  const remakePartial = (label, edit) => {
+    const d = join(scratch, label); rmSync(d, { recursive: true, force: true }); mkdirSync(d)
+    tar(['-xzf', join(scratch, 'partial.tar.gz'), '-C', d])
+    const m = JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')); edit(m, d)
+    writeFileSync(join(d, 'manifest.json'), JSON.stringify(m))
+    tar(['-czf', join(scratch, label + '.tar.gz'), 'manifest.json', 'plugins'], d)
+    return readFileSync(join(scratch, label + '.tar.gz'))
+  }
+  const q1 = await upload(dst, 'bad-ref.tar.gz', remakePartial('bad-ref', (_m, d) => writeFileSync(join(d, 'plugins', USER_A, 'cordis.patch.yml'), readFileSync(join(d, 'plugins', USER_A, 'cordis.patch.yml'), 'utf8') + "    - id: e2e-missing\n      name: '@dsh-serve/e2e-not-there/plugin.mjs'\n")))
+  check('插件的配置引用了这里没有的包：拒绝，说出是哪个', q1.status === 422 && /e2e-not-there/.test(q1.json.error), q1.json?.error)
+  check('合并到一半才被拒的：先前暂存的包也清掉了，状态里不再显示', (await api(dst, '/api/status')).json.staged === null)
+  const q2 = await upload(dst, 'needs-plugin.tar.gz', remakePartial('needs-plugin', (m) => { m.plugins[0].requires = ['@dsh-serve/e2e-absent-plugin'] }))
+  check('依赖的别的插件这里没有装：拒绝', q2.status === 422 && /e2e-absent-plugin/.test(q2.json.error), q2.json?.error)
+  const q3 = await upload(dst, 'needs-peer.tar.gz', remakePartial('needs-peer', (m) => { m.plugins[0].peers = ['e2e-absent-peer'] }))
+  check('要由环境提供的包这里没有：拒绝', q3.status === 422 && /e2e-absent-peer/.test(q3.json.error), q3.json?.error)
+  const q4 = await upload(dst, 'mismatch.tar.gz', remakePartial('mismatch', (m) => { m.plugins[0].version = '9.9.9' }))
+  check('包里的插件和清单对不上：拒绝', q4.status === 422 && /对不上/.test(q4.json.error), q4.json?.error)
+  const q5 = await upload(dst, 'other-version.tar.gz', remakePartial('p-other-version', (m) => { m.dshVersion = '0.0.1' }))
+  check('别的 dsh 版本上生成的：拒绝', q5.status === 422 && /版本必须一致/.test(q5.json.error), q5.json?.error)
+  const q6 = await upload(dst, 'mixed.tar.gz', (() => { const d = join(scratch, 'mixed'); rmSync(d, { recursive: true, force: true }); mkdirSync(join(d, 'web'), { recursive: true }); tar(['-xzf', join(scratch, 'partial.tar.gz'), '-C', d]); writeFileSync(join(d, 'web/package.json'), '{}'); tar(['-czf', join(scratch, 'mixed.tar.gz'), 'manifest.json', 'plugins', 'web'], d); return readFileSync(join(scratch, 'mixed.tar.gz')) })())
+  check('按插件的包里混进了整份的目录：拒绝', q6.status === 422 && /不该有的路径/.test(q6.json.error), q6.json?.error)
+  const o4 = (await api(dst, '/api/status')).json
+  check('这些被拒的都没动现在装着的', JSON.stringify(sorted(names(o4.plugins))) === JSON.stringify(sorted(names(o1.plugins))) && o4.pending === null && (await libOf(dst, 'b')).version === '2.0.0')
+
+  section('10 只开生成、不开安装的环境')
   await src.stop()
   srcCfg = cfg(', install: false'); src.writePatch()
   await src.start()
