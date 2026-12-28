@@ -9,6 +9,7 @@ import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq } from '@deepseek-
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
   SessionAlreadyOwnedError, SessionFormatUnsupportedError, SessionOwnershipLostError, SessionPersistenceCorruptionError,
+  SessionPersistenceNotFoundError,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -413,10 +414,10 @@ describe.skipIf(!hasPg)('session-postgres', () => {
     const ctx = await up(schema)
     const parent = await ctx.sessionPersistence.create(meta('parent'))
     await parent.append(oneTurnLog())
-    const events = [...oneTurnLog(), { type: 'session/end-seed', seq: SessionSeq(6), time: 9, data: { inherited: true } } as unknown as SessionEvent]
+    const continuation = [{ type: 'session/end-seed', seq: SessionSeq(6), time: 9, data: { inherited: true } } as unknown as SessionEvent]
     const header: SessionHeader = { ...meta('child'), isSeeded: true }
     const child = await ctx.sessionPersistence.create(header, {
-      inheritedEventCount: SessionLogOffset(6), parentSource: { sessionId: sid('parent'), endSeq: SessionLogOffset(6), events },
+      inheritedEventCount: SessionLogOffset(6), parentSource: { sessionId: sid('parent'), endSeq: SessionLogOffset(6), continuation },
     })
     await child.close()
     await parent.append([turn(6, 2)])
@@ -427,6 +428,53 @@ describe.skipIf(!hasPg)('session-postgres', () => {
     expect((await reopened.read()).events.map(e => e.type).slice(-2)).toEqual(['turn/end', 'session/end-seed'])
     await reopened.close()
     await expect(ctx.sessionPersistence.create({ ...meta('bad'), isSeeded: true })).rejects.toBeInstanceOf(TypeError)
+  })
+
+  it('分叉：父会话不存在、父会话没那么长、继承条数对不上都拒绝，不留下子会话，同一个 id 还能再建', async () => {
+    const schema = freshSchema()
+    const ctx = await up(schema)
+    const parent = await ctx.sessionPersistence.create(meta('parent'))
+    await parent.append(oneTurnLog())
+    const fork = (parentId: string, endSeq: number, inherited = endSeq) => ctx.sessionPersistence.create({ ...meta('child'), isSeeded: true }, {
+      inheritedEventCount: SessionLogOffset(inherited),
+      parentSource: {
+        sessionId: sid(parentId), endSeq: SessionLogOffset(endSeq),
+        continuation: [{ type: 'session/end-seed', seq: SessionSeq(endSeq), time: 9, data: { inherited: true } } as unknown as SessionEvent],
+      },
+    })
+    await expect(fork('nobody', 6)).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+    await expect(fork('parent', 7)).rejects.toMatchObject({ code: 'SESSION_FORK_PREFIX_NOT_PERSISTED' })
+    await expect(fork('parent', 6, 5)).rejects.toMatchObject({ code: 'SESSION_FORK_INHERITED_COUNT_MISMATCH' })
+    expect(await ctx.sessionPersistence.stat(sid('child'))).toBeUndefined()
+    expect((await ctx.sessionPersistence.list()).map(s => s.header.id)).toEqual(['parent'])
+    const child = await fork('parent', 6)
+    expect((await child.read()).events).toHaveLength(7)
+    await child.close()
+    await parent.close()
+  })
+
+  it('不支持永久删除：能力里说明白，硬要删就明确报错，会话还在', async () => {
+    const ctx = await up(freshSchema())
+    const handle = await ctx.sessionPersistence.create(meta('keep'))
+    await handle.flush()
+    await handle.close()
+    expect(ctx.sessionPersistence.capabilities()).toEqual({ delete: false })
+    await expect(ctx.sessionPersistence.reserveDeletion(sid('keep'))).rejects.toMatchObject({ code: 'SESSION_DELETE_UNSUPPORTED' })
+    expect(await ctx.sessionPersistence.stat(sid('keep'))).toBeDefined()
+  })
+
+  it('库的标识和会话的 revision 重启后不变，搜索索引不用重建；换一个 schema 标识就不同', async () => {
+    const schema = freshSchema()
+    const first = await up(schema)
+    const handle = await first.sessionPersistence.create(meta('same'))
+    await handle.append(oneTurnLog())
+    await handle.close()
+    const before = await first.sessionPersistence.stat(sid('same'))
+    const second = await up(schema)
+    expect(second.sessionPersistence.persistenceId).toBeDefined()
+    expect(second.sessionPersistence.persistenceId).toBe(first.sessionPersistence.persistenceId)
+    expect((await second.sessionPersistence.stat(sid('same')))?.revision).toBe(before?.revision)
+    expect((await up(freshSchema())).sessionPersistence.persistenceId).not.toBe(first.sessionPersistence.persistenceId)
   })
 
   it('从 JSONL 搬进来：内容逐条一致；重复跑会跳过；旧文件不变；搬完能续写', async () => {

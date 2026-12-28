@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 端到端：真实 dsh + client-api + 本插件 + 假模型 + 真实的桶。对象放在 selftest/<随机>/ 下，跑完删除；DSH_HOME 在临时目录。
- *   DSH_BIN=<dsh 0.3.0-rc.1> OSS_BUCKET=… OSS_REGION=oss-cn-… OSS_KEY_ID=… OSS_KEY_SECRET=… node scripts/e2e.mjs     先在两个插件里 npm run build
+ *   DSH_BIN=<dsh 0.4.0-rc.1> OSS_BUCKET=… OSS_REGION=oss-cn-… OSS_KEY_ID=… OSS_KEY_SECRET=… node scripts/e2e.mjs     先在两个插件里 npm run build
  * 子进程只拿到列出来的环境变量。要真实桶的密钥，不进 CI。
  */
 import { execFileSync, spawn } from 'node:child_process'

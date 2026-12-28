@@ -43,6 +43,10 @@
 - `holdForTurn(id)`：提问前调。确认写入权还在并占住；返回 `false` 表示已被接管，手里的 Agent 要释放后重新恢复。
 - `releaseTurn(id)`：一轮没正常走完时调；正常走完的调了没有副作用。
 
+## 和 dsh 版本的关系
+
+0.3.0 起只适配 dsh 0.4，**不能和 dsh 0.3 混用**，要和镜像一起换：0.4 分叉会话时不再传父会话的内容，由后端自己从库里取。0.4 还要求后端在每次落库后上报（会话搜索的索引靠它更新），并给出库的固定标识（索引凭它跨重启复用）。表结构没变。
+
 ## 测试
 
 ```bash
@@ -58,4 +62,4 @@ DSH_BIN=$(command -v dsh) node scripts/e2e.mjs --bench   # 和 JSONL 比耗时
 ## 已知限制
 
 - `list()` 一次取出全部会话头，没有分页（dsh 接口如此）。
-- 没有删除、保留期：dsh 的会话接口不提供删除。
+- 没有删除、保留期：dsh 0.4 起后端可以提供永久删除，这里声明不支持（`capabilities().delete` 为 `false`），调用 `reserveDeletion` 报 `SESSION_DELETE_UNSUPPORTED`。

@@ -53,11 +53,14 @@ export async function apply(ctx, config) {
         });
         yield () => gate.stop();
         const tracker = new Tracker();
+        let persistence;
+        // 句柄关闭时可能还有最后一批落库，要在它们之后把攒着的通知发出去
+        yield () => { persistence?.drainFlushed(); };
         yield tracker.install(ctx);
         service = ctx.plugin({
             name: 'dsh-serve-session-postgres-service',
             apply(serviceCtx) {
-                new PgSessionPersistence(serviceCtx, store, gate, tracker, config.batchDelayMs, (message) => { ctx.logger.warn(message); });
+                persistence = new PgSessionPersistence(serviceCtx, store, gate, tracker, config.batchDelayMs, (message) => { ctx.logger.warn(message); }, `${config.host}:${config.port}/${config.database}/${config.schema}`);
             },
         });
         yield service.dispose;

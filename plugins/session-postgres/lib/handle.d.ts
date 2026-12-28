@@ -93,6 +93,8 @@ export declare class Tracker {
     registerCreated(header: SessionHeader, inheritedEventCount: SessionLogOffset): void;
     claimWrite(id: SessionId): void;
     releaseClaim(id: SessionId): void;
+    /** 登记了新会话、句柄还没建就失败了 */
+    releaseCreated(id: SessionId): void;
     pendingOf(id: SessionId): PendingSession | undefined;
     pendingEntries(): [SessionId, PendingSession][];
     writerOf(id: SessionId): PgSessionHandle | undefined;
@@ -100,6 +102,8 @@ export declare class Tracker {
     closeCompletion(id: SessionId): Promise<void> | undefined;
     adopt(handle: PgSessionHandle): PgSessionHandle;
     release(handle: PgSessionHandle, materialized: boolean): void;
+    /** 等这个会话在本进程的写句柄把收下的事件写完；正在关闭的等它关完 */
+    settleWriter(id: SessionId): Promise<void>;
     flushAll(): Promise<void>;
     closeAll(): Promise<void>;
     /** dsh 不会替后端调 append：会话事件要自己接。返回的清理函数先摘监听，再写完并关闭全部句柄 */
