@@ -34,7 +34,7 @@ const sorted = (list) => [...list].sort()
 const { check, section } = src
 
 const login = { 'x-dsh-serve-proxy-auth': KEY, 'x-dsh-serve-user': encodeURIComponent('研发甲') }
-const W = { ...login, 'x-dsh-serve-plugin-pack': '1' }
+const W = { ...login, 'x-plugin-pack': '1' }
 async function api(env, path, { method = 'GET', headers = login, body } = {}) {
   const r = await fetch(env.base + '/plugin-pack' + path, { method, headers, body })
   const buf = Buffer.from(await r.arrayBuffer()); let json; try { json = JSON.parse(buf.toString()) } catch { json = undefined }
@@ -75,7 +75,7 @@ try {
   check('登录后打开页面', page.status === 200 && page.buf.toString().includes('插件离线包'))
   const st0 = (await api(src, '/api/status')).json
   check('状态里有 dsh 版本和现在装着的插件（带版本）', !!st0?.dshVersion && st0.admin === true && st0.adminsConfigured === false && names(st0.plugins).includes(EXTRA) && names(st0.plugins).includes(SELF) && st0.plugins.every((p) => p.version), JSON.stringify(st0?.plugins))
-  check('写操作不带请求头 x-dsh-serve-plugin-pack：403，什么都没做', (await post(src, '/api/export', undefined, login)).status === 403 && (await api(src, '/api/status')).json.export === null)
+  check('写操作不带请求头 x-plugin-pack：403，什么都没做', (await post(src, '/api/export', undefined, login)).status === 403 && (await api(src, '/api/status')).json.export === null)
   check('别的方法 405，别的路径 404', (await api(src, '/api/status', { method: 'DELETE' })).status === 405 && (await api(src, '/api/nope')).status === 404)
 
   section('2 生成离线包')
@@ -255,7 +255,7 @@ try {
   await src.stop()
   srcCfg = cfg(", admins: ['管理员'], adminOnly: ['@dsh-serve/dsh-plugin-', '" + EXTRA + "']"); src.writePatch()
   await src.start()
-  const as = (user) => { const h = { 'x-dsh-serve-proxy-auth': KEY, ...(user ? { 'x-dsh-serve-user': encodeURIComponent(user) } : {}) }; return { r: h, w: { ...h, 'x-dsh-serve-plugin-pack': '1' } } }
+  const as = (user) => { const h = { 'x-dsh-serve-proxy-auth': KEY, ...(user ? { 'x-dsh-serve-user': encodeURIComponent(user) } : {}) }; return { r: h, w: { ...h, 'x-plugin-pack': '1' } } }
   const boss = as('管理员'), dev = as('研发甲'), anon = as(null)
   const stOf = async (u) => (await api(src, '/api/status', { headers: u.r })).json
   const waitExport = (u) => until(async () => { const s = await stOf(u); return !s.busy && s }, 120000, '打包')

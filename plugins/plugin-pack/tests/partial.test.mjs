@@ -131,3 +131,15 @@ test('两级权限：默认只有管理员能打包的是 @dsh-serve/ 下的插�
   assert.equal(adminOnlyName('@acme/dsh-plugin-biz', ['@acme/']), true)
   assert.equal(adminOnlyName('@dsh-serve/dsh-plugin-client-api', []), false)
 })
+
+// 回归：0.1.0～0.3.0 这个头叫 x-dsh-serve-plugin-pack，登录代理会删掉客户端带来的 x-dsh-serve-*，经代理打开页面时写操作全部 403
+test('写操作的请求头不以 x-dsh-serve- 开头（否则被登录代理删掉），页面发的和接口认的是同一个', async () => {
+  const { WRITE_HEADER } = await import('../lib/index.js')
+  const { readFileSync } = await import('node:fs')
+  assert.equal(WRITE_HEADER.startsWith('x-dsh-serve-'), false)
+  const page = readFileSync(new URL('../lib/page.html', import.meta.url), 'utf8')
+  assert.ok(page.includes("const HEAD = { '" + WRITE_HEADER + "': '1' }"))
+  assert.equal(/x-dsh-serve-/i.test(page), false)
+  const proxy = readFileSync(new URL('../../../deploy/web-auth/proxy.mjs', import.meta.url), 'utf8')
+  assert.ok(proxy.includes("k.startsWith('x-dsh-serve-')"), '登录代理删头的规则变了，重新核对这个头会不会被删')
+})

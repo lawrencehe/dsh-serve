@@ -45,7 +45,7 @@ const base = location.pathname.replace(/\/+$/, '')
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const mb = (n) => n == null ? '' : (n / 1048576).toFixed(1) + ' MB'
 const when = (t) => t ? new Date(t).toLocaleString() : ''
-const HEAD = { 'x-dsh-serve-plugin-pack': '1' }
+const HEAD = { 'x-plugin-pack': '1' }
 let st = null, waitingRestart = false, uploading = false, lastExportId = null
 const picked = new Set()
 

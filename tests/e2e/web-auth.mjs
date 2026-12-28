@@ -62,9 +62,10 @@ try {
   console.log('W3 选实例')
   const list = await a.get('/_instances')
   check('清单：标出默认的和不通的', JSON.stringify(list.json) === JSON.stringify({ default: '2', instances: [{ name: '2', ok: true }, { name: '3', ok: true }, { name: '4', ok: false }] }), list.text)
-  const m3 = await a.get('/_instances/3/ops-monitor/api/summary?from=1&to=2', { headers: { 'x-dsh-serve-user': 'forged', 'x-dsh-serve-proxy-auth': 'forged' } })
+  const m3 = await a.get('/_instances/3/ops-monitor/api/summary?from=1&to=2', { headers: { 'x-dsh-serve-user': 'forged', 'x-dsh-serve-proxy-auth': 'forged', 'x-dsh-serve-anything': '1', 'x-plugin-pack': '1' } })
   check('转到选中的实例，去掉前缀，参数原样', m3.json?.name === 'i3' && m3.json.url === '/ops-monitor/api/summary?from=1&to=2', m3.text)
   check('带上信任头和账号，客户端伪造的被换掉', m3.json?.headers['x-dsh-serve-proxy-auth'] === KEY && m3.json.headers['x-dsh-serve-user'] === 'ops')
+  check('客户端带的其他 x-dsh-serve- 头一律删掉；plugin-pack 页面写操作用的头（x-plugin-pack）原样转过去', m3.json?.headers['x-dsh-serve-anything'] === undefined && m3.json.headers['x-plugin-pack'] === '1', JSON.stringify(m3.json?.headers))
   check('不通的实例返回 502，不会落到别的实例', (await a.get('/_instances/4/ops-monitor/')).status === 502)
   for (const p of ['/_instances/', '/_instances/3', '/_instances/3/', '/_instances/3/api/session', '/_instances/3/ops-monitorx', '/_instances/9/ops-monitor/', '/_instances/3/ops-monitor/../api/session', '/_instances/3/ops-monitor/%2e%2e/api', '/_instances/3/ops-monitor%2f..%2fapi', '/_instances/3//ops-monitor/', '/_instances/3/ops-monitor/..\\api', '/_instances/../usage/', '/_instances/3/v1/parameters']) {
     const r = await a.get(p); check('不放行 ' + p, r.status === 404, r.status + ' ' + r.text)
