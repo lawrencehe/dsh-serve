@@ -1,0 +1,147 @@
+# DSH Serve 单主机部署：一台 Linux 服务器上用 docker compose 起全套（dsh + 登录代理 + PostgreSQL）。
+# 和 K8S 清单（../k8s.yaml.tpl）用同一个镜像、同一套插件、同一套目录约定，区别只是存储和入口换成本机的。
+# 参数在 env（照 env.example 填），密钥在 secrets.env（权限 600）；两个文件都只用来替换本文件里的 ${…}，
+# 不会整份注入容器。一般不直接敲 docker compose，用同目录的 install.sh。
+#   docker compose --env-file env --env-file secrets.env up -d
+name: ${DSH_SERVE_PROJECT:-dsh-serve}
+
+x-dsh-image: &dsh-image ${DSH_SERVE_IMAGE:?缺 DSH_SERVE_IMAGE}
+
+services:
+  # 启动前步骤：建目录、把属主改成运行用户（uid 1000）。对应 K8S 清单里的 own-dsh-home。
+  # dsh 存附件前要 chmod 自己的数据目录，属主不对时上传全部失败而接口仍返回 200，所以这一步不能省。
+  init:
+    image: *dsh-image
+    user: "0:0"
+    network_mode: none
+    restart: "no"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        mkdir -p /d/instances/dsh-0/profiles /d/releases/${DSH_SERVE_RELEASE:?缺 DSH_SERVE_RELEASE}/web
+        /d/releases/${DSH_SERVE_RELEASE}/local-plugins /d/shared/workspace /d/shared/home &&
+        chown 1000:1000 /d/instances /d/instances/dsh-0 /d/instances/dsh-0/profiles /d/releases
+        /d/releases/${DSH_SERVE_RELEASE} /d/releases/${DSH_SERVE_RELEASE}/web
+        /d/releases/${DSH_SERVE_RELEASE}/local-plugins /d/shared /d/shared/workspace /d/shared/home
+    volumes:
+      - ${DSH_SERVE_DATA_DIR:?缺 DSH_SERVE_DATA_DIR}:/d
+
+  # 会话库。以后改用外部 PostgreSQL：env 里把 COMPOSE_PROFILES 置空、DSH_SERVE_SESSION_PG_HOST 改成外部地址。
+  postgres:
+    image: ${DSH_SERVE_PG_IMAGE:?缺 DSH_SERVE_PG_IMAGE}
+    profiles: ["local-pg"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DSH_SERVE_SESSION_PG_USER:?缺 DSH_SERVE_SESSION_PG_USER}
+      POSTGRES_DB: ${DSH_SERVE_SESSION_PG_DATABASE:-dsh_serve}
+      POSTGRES_PASSWORD: ${DSH_SERVE_SESSION_PG_PASSWORD:?缺 DSH_SERVE_SESSION_PG_PASSWORD}
+      TZ: ${DSH_SERVE_TZ:-UTC}
+    volumes:
+      - ${DSH_SERVE_DATA_DIR}/pg:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: ${DSH_SERVE_PG_MEMORY_LIMIT:-1g}
+    security_opt: ["no-new-privileges:true"]
+
+  dsh:
+    image: *dsh-image
+    hostname: dsh-0
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy, required: false}
+    environment:
+      - DSH_HOME=/data/dsh
+      - DSH_PORT=3080
+      # 实例名：写进会话的写入权、路由表。单主机固定是 dsh-0，不要改（改名要连数据目录和库里的占用一起改）
+      - DSH_SERVE_INSTANCE=dsh-0
+      - DSH_TRUSTED_HOSTS=${DSH_SERVE_PUBLIC_HOST:?缺 DSH_SERVE_PUBLIC_HOST} dsh-0 dsh-0:3080 dsh dsh:3080 localhost:3080 127.0.0.1:3080 ${DSH_SERVE_EXTRA_TRUSTED_HOSTS:-}
+      - DSH_PUBLIC_URL=${DSH_SERVE_PUBLIC_URL:?缺 DSH_SERVE_PUBLIC_URL}
+      - NODE_OPTIONS=--max-old-space-size=${DSH_SERVE_NODE_HEAP_MB:-2048}
+      - TZ=${DSH_SERVE_TZ:-UTC}
+      - DSH_SERVE_CLIENT_API_KEY=${DSH_SERVE_CLIENT_API_KEY:?缺 DSH_SERVE_CLIENT_API_KEY}
+      - DSH_SERVE_PROXY_KEY=${DSH_SERVE_PROXY_KEY:?缺 DSH_SERVE_PROXY_KEY}
+      # 会话存 PG 的总开关是 HOST：留空就退回文件存储（切到 PG 之后的会话不会回到文件）
+      - DSH_SERVE_SESSION_PG_HOST=${DSH_SERVE_SESSION_PG_HOST-postgres}
+      - DSH_SERVE_SESSION_PG_PORT=${DSH_SERVE_SESSION_PG_PORT:-5432}
+      - DSH_SERVE_SESSION_PG_USER=${DSH_SERVE_SESSION_PG_USER}
+      - DSH_SERVE_SESSION_PG_DATABASE=${DSH_SERVE_SESSION_PG_DATABASE:-dsh_serve}
+      - DSH_SERVE_SESSION_PG_PASSWORD=${DSH_SERVE_SESSION_PG_PASSWORD}
+      # 模型 key：变量名和模型提供商配置里的 apiKeyEnv 一致，名字里要带 KEY（dsh 起子进程时靠它滤掉）
+      - ${DSH_SERVE_LLM_KEY_ENV:-LLM_API_KEY}=${DSH_SERVE_LLM_API_KEY:-}
+    volumes:
+      - ${DSH_SERVE_DATA_DIR}/instances/dsh-0:/data/dsh
+      - ${DSH_SERVE_DATA_DIR}/releases/${DSH_SERVE_RELEASE}/web:/data/dsh/profiles/web
+      - ${DSH_SERVE_DATA_DIR}/releases/${DSH_SERVE_RELEASE}/local-plugins:/data/dsh/local-plugins
+      - ${DSH_SERVE_DATA_DIR}/shared/workspace:/workspace
+      - ${DSH_SERVE_DATA_DIR}/shared/home:/home/node
+      - ../deploy.patch.yml:/etc/dsh/deploy.patch.yml:ro
+    tmpfs:
+      # 要带 exec：dsh 的原生模块加载器会把 .node 文件放到 /tmp 再加载，docker 的 tmpfs 默认是 noexec
+      - /tmp:size=1g,mode=1777,exec
+    # client-api（/v1/*）给业务网关用：只绑到指定地址，靠主机防火墙限制来源；登录代理不转发 /v1/
+    ports:
+      - "${DSH_SERVE_API_BIND:-127.0.0.1:3080}:3080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(3080, require('os').hostname()).on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    cpus: ${DSH_SERVE_CPU_LIMIT:-2}
+    mem_limit: ${DSH_SERVE_MEMORY_LIMIT:-3g}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+
+  # 账号密码登录代理：工作台的唯一入口。和 dsh 用同一个镜像（只用里面的 node）。
+  web-auth:
+    image: *dsh-image
+    restart: unless-stopped
+    depends_on:
+      dsh: {condition: service_started}
+    user: "1000:1000"
+    entrypoint: ["node", "/app/proxy.mjs"]
+    environment:
+      PORT: "8080"
+      UPSTREAM_HOST: dsh-0
+      UPSTREAM_PORT: "3080"
+      USERS_FILE: /etc/dsh-web-auth/users.json
+      SESSION_DAYS: ${DSH_SERVE_WEB_AUTH_SESSION_DAYS:-30}
+      LOGIN_TITLE: ${DSH_SERVE_WEB_AUTH_TITLE:-DSH Serve}
+      BLOCKED_PREFIXES: "/v1/,/v1"
+      INSTANCES: dsh-0
+      INSTANCE_HOST: "{instance}"
+      USAGE_UPSTREAM: ""
+      # 入口只有 HTTP 时设成 0，否则浏览器登录不了；有 HTTPS 就保持 1
+      COOKIE_SECURE: ${DSH_SERVE_WEB_AUTH_COOKIE_SECURE:-1}
+      PROXY_KEY: ${DSH_SERVE_PROXY_KEY}
+      SESSION_KEY: ${DSH_SERVE_WEB_SESSION_KEY:?缺 DSH_SERVE_WEB_SESSION_KEY}
+      TZ: ${DSH_SERVE_TZ:-UTC}
+    volumes:
+      - ../web-auth/proxy.mjs:/app/proxy.mjs:ro
+      # 挂目录而不是单个文件：账号表整份重写后，容器里才看得到新的
+      - ${DSH_SERVE_SECRETS_DIR:?缺 DSH_SERVE_SECRETS_DIR}:/etc/dsh-web-auth:ro
+    ports:
+      - "${DSH_SERVE_WEB_BIND:-127.0.0.1:8080}:8080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/_auth/healthz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    read_only: true
+    mem_limit: 384m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  default:
+    # 只在验证「不联网也能跑」时改成 true：容器之间互通但出不了主机，发布的端口也不通
+    internal: ${DSH_SERVE_NETWORK_INTERNAL:-false}
