@@ -37,6 +37,12 @@ export function writeState(file, state) {
 }
 
 const sub = (root, name) => join(root.dir, DOT, name)
+/** 一份包的记录（state.staged / current / previous）缩成结果里要带的几样：包名、哪种包、哪些插件什么版本 */
+export function packBrief(rec) {
+  if (!rec?.manifest) return { pack: rec?.name ?? null }
+  const plugins = (rec.manifest.plugins ?? []).map((p) => p.name + '@' + p.version)
+  return { pack: rec.name ?? null, kind: rec.kind ?? 'full', plugins: rec.kind === 'plugins' ? plugins : null, pluginCount: plugins.length }
+}
 
 /**
  * 把 source（staged 或 prev）换成现行内容，原来的现行内容变成 prev。分四步，每步做完记一次状态，任何一步被打断都能接着做：
@@ -107,7 +113,7 @@ function finish(roots, state, now) {
     [state.current, state.previous] = [state.previous ?? null, state.current ?? null]
     state.pending = null
     state.trial = null
-    state.last = { action: 'rollback', ok: true, at: now, by: sw.by ?? null, message: '已退回上一份' }
+    state.last = { action: 'rollback', ok: true, at: now, by: sw.by ?? null, ...packBrief(state.previous), message: '已退回上一份' }   // pack：被退掉的那一份
     return '已退回上一份'
   }
   // auto-rollback：换回来以后，刚才那份（现在在 prev 里）是坏的，删掉，免得被「退回上一份」再装上
@@ -115,7 +121,7 @@ function finish(roots, state, now) {
   state.current = state.previous ?? null
   state.previous = null
   for (const r of roots) rmSync(sub(r, 'prev'), { recursive: true, force: true })
-  state.last = { action: state.trial?.action ?? 'install', ok: false, rolledBack: true, at: now, by: state.trial?.by ?? null, pack: failedPack?.name ?? null,
+  state.last = { action: state.trial?.action ?? 'install', ok: false, rolledBack: true, at: now, by: state.trial?.by ?? null, ...packBrief(failedPack),
     message: '换上以后 dsh 没有正常启动（没等到确认就又重启了），已自动退回上一份' }
   state.trial = null
   state.pending = null

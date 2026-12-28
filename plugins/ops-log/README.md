@@ -4,7 +4,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `lib/index.js` | 插件主体：接 8 个来源（日志出口、插件状态、插件管理、配置保存、预设巡检、文件快照、请求与连接、启停记录） |
+| `lib/index.js` | 插件主体：接 9 个来源（日志出口、插件状态、插件管理、插件离线包、配置保存、预设巡检、文件快照、请求与连接、启停记录） |
 | `lib/util.js` | 打码、按行比较、日期等纯函数 |
 | `tests/` | `node --test plugins/ops-log/tests/`，改 `lib/` 后、装进容器前跑 |
 | `cordis.patch.yml` | 默认配置：目录 `/data/dsh/logs`、保留 60 天、预设巡检每 60 秒 |
@@ -23,6 +23,7 @@
 | `log` | `error` / `warn` / `info` | `logger`、`message`；`replayed: true` 是插件装上前、从 dsh 内存缓冲里补记的 |
 | `status` | `active` / `failed` / `inactive` / `disposed` | `plugin`、`entry`、`from`、`error`。只记顶层插件和任何失败 |
 | `plugin` | `operation` / `install-state` / `install-log` / `changed` / `update-state` | 插件管理器的操作：类型、目标包、版本、阶段、pnpm 输出 |
+| `plugin-pack` | `result` / `upload` / `install` / `rollback` / `export` / `denied` / `lock-busy` 等 | 插件离线包（`plugin-pack` 0.4.0 起）的操作：`user` 是登录代理的账号。**`result` 是一次安装或退回的结果**：`action`、`ok`、`pack`（包名）、`plugins`（按插件的包：每个插件 `名字@版本`）、`message`（没装成的原因），`rolledBack: true` 是换上以后没起来、自动退回了 |
 | `config` | `commit` | 网页上保存的配置：`plugin`、`entry`、`config` |
 | `preset` | `snapshot` / `broken` / `recovered` / `added` / `removed` / `poll-error` | 预设可用性变化，不可用时 `broken` 是 dsh 给的原因原文 |
 | `file` | `changed` / `created` / `deleted` | `file`、`why`（`watch` 运行中发现，`since-last-snapshot` 启动时发现）、`removed` / `added`（改动的行，已打码） |
@@ -44,6 +45,7 @@ $K sh -c 'L=$DSH_HOME/logs; ls -la $L'                                          
 $K sh -c 'L=$DSH_HOME/logs; grep -h "\"source\":\"preset\"" $L/ops-*.jsonl | tail'       # 预设可用性变化
 $K sh -c 'L=$DSH_HOME/logs; grep -h "\"event\":\"failed\"" $L/ops-*.jsonl | tail'        # 插件失败
 $K sh -c 'L=$DSH_HOME/logs; grep -h "\"source\":\"\(plugin\|config\|file\)\"" $L/ops-<日期>.jsonl'   # 当天的变更
+$K sh -c 'L=$DSH_HOME/logs; grep -h "\"source\":\"plugin-pack\",\"event\":\"result\"" $L/ops-*.jsonl | tail'   # 谁在什么时候更新了哪些插件，成没成
 $K sh -c 'L=$DSH_HOME/logs; grep -h "\"user\":\"<账号>\"" $L/ops-<日期>.jsonl | grep -v commands/list | tail'
 ```
 

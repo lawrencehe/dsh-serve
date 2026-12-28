@@ -88,7 +88,10 @@ function render() {
   if (waitingRestart || st.pending) banner = '<div class="banner wait">' + (st.pending?.action === 'rollback' ? '正在退回上一份' : '正在安装') + '：dsh 重启中，这个页面会自己恢复，不用刷新。</div>'
   else if (st.trial) banner = '<div class="banner wait">新的插件包已经换上，正在确认 dsh 正常启动（几十秒）。这段时间不要重启。</div>'
   else if (st.last) banner = '<div class="banner ' + (st.last.ok ? 'ok' : 'bad') + '">' + esc(when(st.last.at)) + '　' + esc(st.last.message) + (st.last.pack ? '（' + esc(st.last.pack) + '）' : '') + (st.last.by ? '　操作人：' + esc(st.last.by) : '') + '</div>'
+  const lk = st.lock, lockedOut = !!lk && !lk.mine
+  if (lockedOut) banner = '<div class="banner wait">账号 ' + esc(lk.by ?? '（认不出）') + ' 正在更新插件（' + esc(when(lk.at)) + ' 开始）。同一时间只能一个人更新：等 TA 装完或放弃，' + Math.round(lk.idleMs / 60000) + ' 分钟没有动作会自动让出。' + (admin && st.adminsConfigured ? '　<button id="unlock">让 TA 让出</button>' : '') + '</div>' + banner
   $('banner').innerHTML = banner
+  if ($('unlock')) $('unlock').onclick = async () => { if (!confirm('让 ' + (lk.by ?? '对方') + ' 让出更新？TA 已上传的包还在，之后谁都可以接着操作。')) return; try { st = await call('/api/lock/release', { method: 'POST' }); render() } catch (e) { alert(e.message) } }
   const ex = st.export
   $('export').disabled = !!st.busy
   $('exportState').innerHTML = !ex ? '' : ex.status === 'building' ? '打包中……（几十秒到几分钟，看插件多少）'
@@ -100,7 +103,7 @@ function render() {
   $('prevCard').classList.toggle('hide', !canInstall)
   $('installLimited').classList.toggle('hide', admin)
   $('stagedHidden').classList.toggle('hide', !st.stagedHidden)
-  const locked = !!st.busy || !!st.pending || waitingRestart || uploading
+  const locked = !!st.busy || !!st.pending || waitingRestart || uploading || lockedOut
   $('upload').disabled = locked || !!st.stagedHidden
   const sg = st.staged
   $('staged').classList.toggle('hide', !sg)

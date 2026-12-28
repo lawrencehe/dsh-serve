@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { applyOnStart, readState, rootsOf, stateFileOf, writeState } from '../lib/apply.mjs'
+import { applyOnStart, packBrief, readState, rootsOf, stateFileOf, writeState } from '../lib/apply.mjs'
 
 function put(base, files) { for (const [f, text] of Object.entries(files)) { mkdirSync(dirname(join(base, f)), { recursive: true }); writeFileSync(join(base, f), text) } }
 function tree(dir, skip = ['.plugin-pack']) {
@@ -31,6 +31,15 @@ function stage(env, webFiles = NEW_WEB, localFiles = NEW_LOCAL) {
   if (localFiles) put(join(env.loc, '.plugin-pack/staged'), localFiles)
   writeState(env.file, { ...readState(env.file), staged: { name: 'new.tar.gz' }, pending: { action: 'install', by: 'alice' } })
 }
+
+test('结果里带的包信息：按插件的包列出每个插件和版本，整份的只给个数', () => {
+  const plugins = [{ name: '@acme/a', version: '1.2.0' }, { name: '@acme/b', version: '0.1.0' }]
+  assert.deepEqual(packBrief({ name: 'p.tar.gz', kind: 'plugins', manifest: { plugins } }), { pack: 'p.tar.gz', kind: 'plugins', plugins: ['@acme/a@1.2.0', '@acme/b@0.1.0'], pluginCount: 2 })
+  assert.deepEqual(packBrief({ name: 'f.tar.gz', kind: 'full', manifest: { plugins } }), { pack: 'f.tar.gz', kind: 'full', plugins: null, pluginCount: 2 })
+  assert.deepEqual(packBrief({ name: 'old.tar.gz', manifest: { plugins } }), { pack: 'old.tar.gz', kind: 'full', plugins: null, pluginCount: 2 }, '0.1.x 留下的记录没有 kind')
+  assert.deepEqual(packBrief(null), { pack: null })
+  assert.deepEqual(packBrief({ name: null }), { pack: null })
+})
 
 test('没有状态文件：什么都不做', () => {
   const env = setup()
