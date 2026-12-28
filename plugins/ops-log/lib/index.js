@@ -114,6 +114,14 @@ export function apply(ctx, config = {}) {
   }))
   ctx.on('plugin-manager/changed', safe((c) => { rec('plugin', 'changed', { reason: c?.reason }) }))
 
+  // ---------- C2 插件离线包（plugin-pack）：谁在什么时候上传、安装、退回了哪个包，成没成 ----------
+  // plugin-pack 把它的每条操作记录作为事件发出来；装上、退回的结果是 event=result（带 ok、插件清单、原因）
+  ctx.on('dsh-serve/plugin-pack', safe((r) => {
+    if (!r || typeof r !== 'object') return
+    const { ts: _ts, event, by, instance: _instance, ...detail } = r
+    rec('plugin-pack', String(event ?? 'unknown'), { user: by ?? null, ...JSON.parse(safeJson(detail, 4096)) })
+  }))
+
   // ---------- D 配置保存 ----------
   ctx.on('internal/commit', safe((fiber, cfg) => {
     rec('config', 'commit', { plugin: fiber?.name, entry: entryOf(fiber)?.options?.id, config: safeJson(cfg, 4096) })

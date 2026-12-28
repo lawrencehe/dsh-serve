@@ -11,17 +11,18 @@
  *   - 确认：换上以后本插件起来并等过 confirmDelayMs，才算装成；没等到就又重启的，apply.mjs 自动换回上一份。
  * 页面和接口挂在 route（默认 /plugin-pack）下，按 dsh 的默认规则要登录。写操作另要带请求头 x-plugin-pack: 1（别的网站的页面带不上）。
  * 两级权限（配置项 admins，防误操作用，不是安全边界）：配了管理员名单以后，名单外的账号看不到、也打包不了 adminOnly 前缀的插件
- * （默认 @dsh-serve/），不能生成全部插件的包，不能上传、安装、退回。没配名单时不分级。
+ * 同一时间只让一个人更新：谁先开始上传（或点退回）谁占用，装完确认、放弃或太久没动作（lockIdleMs）才让出，期间别的账号的上传、安装、放弃、退回都是 409。
+ * （默认 @dsh-serve/），不能生成全部插件的包；上传、安装、退回只能对「只含业务插件的按插件的包」做（othersInstall: false 时都不能做）。没配名单时不分级。
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { DOT, KEEP, readState, rootsOf, stateFileOf, writeState } from './apply.mjs'
-import { adminOnlyName, closureOf, DEFAULT_ADMIN_ONLY, insertBundle, isAdminAccount, patchRefs } from './partial.mjs'
+import { DOT, KEEP, packBrief, readState, rootsOf, stateFileOf, writeState } from './apply.mjs'
+import { adminOnlyName, closureOf, DEFAULT_ADMIN_ONLY, insertBundle, isAdminAccount, lockHolder, openManifest, patchRefs } from './partial.mjs'
 
 export const name = 'dsh-serve-plugin-pack'
 const PAGE = new URL('./page.html', import.meta.url)
@@ -30,6 +31,8 @@ const FORMAT = 1            // 整份：包里是 web/ 和 local-plugins/，安�
 const FORMAT_PLUGINS = 2    // 按插件：包里是 plugins/<包名>/（带着它自己的依赖），安装时只换这几个，其余不动
 // 名字不能以 x-dsh-serve- 开头：登录代理（deploy/web-auth/proxy.mjs）会把客户端带来的这类头全部删掉（防伪造信任头），页面发的就到不了这里
 export const WRITE_HEADER = 'x-plugin-pack'
+/** 每条操作记录同时作为 cordis 事件发出来，运维日志插件（ops-log）接了就记进运维日志；没人接就只在 plugin-pack.jsonl 里 */
+export const AUDIT_EVENT = 'dsh-serve/plugin-pack'
 const HEADER = WRITE_HEADER
 const PACK_NAME = /^[A-Za-z0-9._-]{1,120}\.tar\.gz$/
 
@@ -114,6 +117,8 @@ export function apply(ctx, config = {}) {
   const list = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]).map(String).filter(Boolean)
   const admins = list(config.admins)                                          // 空：不分级，所有人都是管理员
   const adminOnly = config.adminOnly == null ? DEFAULT_ADMIN_ONLY : list(config.adminOnly)
+  const lockIdleMs = Number(config.lockIdleMs ?? 600_000)                     // 占着更新的人多久没动作就让出
+  const othersInstall = config.othersInstall !== false                        // 名单外的账号能不能上传、安装、退回只含业务插件的包
   const proxyKey = Buffer.from(process.env[config.proxyKeyEnv || 'DSH_SERVE_PROXY_KEY'] ?? '')
   const roots = rootsOf(home, profile), [web, local] = roots
   const stateFile = stateFileOf(home, profile)
@@ -122,8 +127,20 @@ export function apply(ctx, config = {}) {
   const warn = (what, e) => console.error('plugin-pack: ' + what, e?.message ?? e)
   let disposed = false, busy = null            // busy：正在做的大动作（打包 / 校验），同一时间只做一个
 
+  // 页面上「更新记录」用的：最近几次安装、退回的结果。启动时从操作记录文件的末尾读回来，之后每记一条跟着加
+  const historyMax = Number(config.historyMax ?? 30)
+  const history = []
+  try {
+    const size = statSync(logFile).size, want = Math.min(size, 512 * 1024), buf = Buffer.alloc(want)
+    const fd = openSync(logFile, 'r'); try { readSync(fd, buf, 0, want, size - want) } finally { closeSync(fd) }
+    for (const line of buf.toString().split('\n')) { if (!line.includes('"event":"result"')) continue; try { history.push(JSON.parse(line)) } catch { /* 截断的第一行 */ } }
+    history.splice(0, Math.max(0, history.length - historyMax))
+  } catch (e) { if (e?.code !== 'ENOENT') warn('history', e) }
   const audit = (event, who, detail = {}) => {
-    const line = JSON.stringify({ ts: new Date().toISOString(), instance, event, by: who ?? null, ...detail }) + '\n'
+    const record = { ts: new Date().toISOString(), instance, event, by: who ?? null, ...detail }
+    const line = JSON.stringify(record) + '\n'
+    try { ctx.emit?.(AUDIT_EVENT, record) } catch (e) { warn('emit', e) }
+    if (event === 'result') { history.push(record); if (history.length > historyMax) history.splice(0, history.length - historyMax) }
     mkdir(dirname(logFile), { recursive: true }).then(() => appendFile(logFile, line, { mode: 0o640 })).catch((e) => warn('audit', e))
   }
   const header = (req, k) => { const v = req.headers?.[k]; return Array.isArray(v) ? v[0] : v }
@@ -140,14 +157,36 @@ export function apply(ctx, config = {}) {
   const update = (fn) => { const s = state(); fn(s); writeState(stateFile, s); return s }
   const hasPrev = () => existsSync(join(web.dir, DOT, 'prev'))
 
+  // ---------- 占用：同一时间只让一个人更新（上传到装完确认是一件事，中间不让别人插进来） ----------
+  const lockOf = (s = state()) => lockHolder(s.lock, { idleMs: lockIdleMs, active: !!(s.pending || s.trial) })
+  /** 占用或续上。who 认不出（不是经登录代理进来的）时都记成 null，互相分不开，等于不排队 */
+  const takeLock = (who) => update((s) => { const now = new Date().toISOString(), l = lockOf(s); s.lock = l && l.by === who ? { ...l, touched: now } : { by: who, at: now, touched: now } })
+  const dropLock = () => { if (state().lock) update((s) => { s.lock = null }) }
+  // 启动时：没有装到一半的、也没有传好等着装的，上次留下的占用就不算了（比如退回已经做完、上传到一半 dsh 重启了）
+  try { const s = state(); if (s.lock && !s.pending && !s.trial && !s.staged) dropLock() } catch (e) { warn('lock', e) }
+
+  // ---------- 结果：每次安装或退回落一条 result（谁、哪个包、哪些插件、成没成、原因），只记一次 ----------
+  // 换目录是在 dsh 启动前由 apply.mjs 做的，那时写不了操作记录；它把结果留在 state.last，这里在启动后补记
+  function reportLast() {
+    try {
+      const s = state(), last = s.last
+      if (!last?.at || s.reported === last.at) return
+      update((st) => { st.reported = last.at })
+      audit('result', last.by, { action: last.action, ok: !!last.ok, rolledBack: !!last.rolledBack, at: last.at, pack: last.pack ?? null, kind: last.kind ?? null, plugins: last.plugins ?? null, pluginCount: last.pluginCount ?? null, message: last.message })
+    } catch (e) { warn('report', e) }
+  }
+  const reportTimer = setTimeout(() => { if (!disposed) reportLast() }, Number(config.reportDelayMs ?? 3000))   // 等一下：让运维日志插件先起来
+  reportTimer.unref?.()
+
   // ---------- 确认：本插件起来并等过 confirmDelayMs，上次换上的包才算装成 ----------
   const confirmTimer = setTimeout(() => {
     if (disposed) return
     try {
       const s = state()
       if (!s.trial) return
-      update((st) => { st.last = { action: st.trial.action, ok: true, at: new Date().toISOString(), by: st.trial.by ?? null, pack: st.current?.name ?? null, message: '已装上并确认 dsh 正常启动' }; st.trial = null })
+      update((st) => { st.last = { action: st.trial.action, ok: true, at: new Date().toISOString(), by: st.trial.by ?? null, ...packBrief(st.current), message: '已装上并确认 dsh 正常启动' }; if (st.current) st.current = { ...st.current, installedBy: st.trial.by ?? null, installedAt: st.last.at }; st.trial = null; st.lock = null })
       audit('confirmed', s.trial.by, { pack: s.current?.name ?? null })
+      reportLast()
     } catch (e) { warn('confirm', e) }
   }, confirmDelayMs)
   confirmTimer.unref?.()
@@ -209,7 +248,8 @@ export function apply(ctx, config = {}) {
   const fingerprint = () => { try { return createHash('sha256').update(readFileSync(join(web.dir, 'package.json'))).digest('hex') } catch { return null } }
   const readJsonFile = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return null } }
   const copyTree = (from, to, exclude) => run('sh', ['-c', 'tar -C "$1" --anchored ' + exclude.map((n) => "--exclude='./" + n + "'").join(' ') + ' -cf - . | tar -C "$2" -xf -', 'sh', from, to])
-  async function verifyAndStage(up) {
+  /** gate(manifest)：这个账号不能装这个包时返回原因；在动暂存目录之前问，被拒的不影响先前通过的包 */
+  async function verifyAndStage(up, gate) {
     const size = (await stat(up.file)).size
     if (size !== up.size) throw new Error('只收到 ' + size + ' 字节，应为 ' + up.size + '，请重新上传')
     const sha256 = await sha256Of(up.file)
@@ -226,6 +266,8 @@ export function apply(ctx, config = {}) {
     if (bad !== undefined) throw new Error('包里有不该有的路径：' + bad.slice(0, 200))
     const problem = manifestProblem(manifest, here)
     if (problem) throw new Error(problem)
+    const denied = gate?.(manifest)
+    if (denied) throw Object.assign(new Error(denied), { denied: true })
     const more = manifest.format === FORMAT_PLUGINS ? await stagePlugins(up, manifest) : await stageFull(up, names)
     return { name: up.name, size, sha256, shaChecked: !!want, manifest, by: up.by, at: new Date().toISOString(), ...more }
   }
@@ -323,19 +365,28 @@ export function apply(ctx, config = {}) {
   }
   /** 这个包名单外的账号能不能看、能不能下：只有按插件生成、且不含管理员才能打包的插件的 */
   const openExport = (job) => !!job?.plugins && !job.plugins.some((n) => adminOnlyName(n, adminOnly))
+  /** 已上传的包、现在装着的那一份（状态里的记录）是不是名单外的账号也能动的 */
+  const openRecord = (rec) => openManifest(rec?.manifest, adminOnly)
   function status(who) {
-    const s = state(), admin = isAdminAccount(who, admins)
+    const s = state(), admin = isAdminAccount(who, admins), l = lockOf(s)
     const full = {
       instance, ...here, self: { name: SELF.name, version: SELF.version }, installEnabled, chunkBytes, maxPackBytes, busy,
-      account: who, admin, adminsConfigured: admins.length > 0,
+      account: who, admin, adminsConfigured: admins.length > 0, installAllowed: admin || othersInstall,
+      lock: l ? { by: l.by ?? null, at: l.at, touched: l.touched, mine: (l.by ?? null) === (who ?? null), idleMs: lockIdleMs } : null,
       plugins: listPlugins(web.dir),
       export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at, plugins: exported.plugins ?? null },
       current: s.current ?? null, previous: hasPrev() ? (s.previous ?? { name: null }) : null,
       staged: s.staged ?? null, pending: s.pending ?? null, trial: s.trial ?? null, last: s.last ?? null,
+      // 点退回会撤掉的那一次安装：现在装着的这一份是谁、什么时候装上的、有哪些插件（不一定是点退回的人自己装的）
+      undo: hasPrev() && s.current ? { ...packBrief(s.current), by: s.current.installedBy ?? s.current.by ?? null, at: s.current.installedAt ?? null } : null,
+      history: [...history].reverse(),
     }
     if (admin) return full
-    // 名单外的账号：不列管理员才能打包的插件；别人生成的含这些插件的包、已上传的包、上一份都不给看（这些操作它也做不了）
-    return { ...full, plugins: full.plugins.filter((p) => !adminOnlyName(p.name, adminOnly)), export: openExport(exported) ? full.export : null, staged: null, previous: null }
+    // 名单外的账号：不列管理员才能打包的插件；别人生成的含这些插件的包不给看。
+    // 已上传的包只在它只含业务插件时给看（它能装）；上一份只在现在装着的是这样的包时给看（它能退）。看不到但其实有的，用 stagedHidden / previousLocked 标出来
+    const seeStaged = othersInstall && openRecord(s.staged), seePrev = othersInstall && openRecord(s.current)
+    return { ...full, plugins: full.plugins.filter((p) => !adminOnlyName(p.name, adminOnly)), export: openExport(exported) ? full.export : null,
+      staged: seeStaged ? full.staged : null, stagedHidden: !!s.staged && !seeStaged, previous: seePrev ? full.previous : null, previousLocked: !!full.previous && !seePrev, undo: seePrev ? full.undo : null }
   }
   async function handler(req, res) {
     try {
@@ -373,9 +424,28 @@ export function apply(ctx, config = {}) {
         build(job).finally(() => { busy = null })
         return send(res, 202, status(who))
       }
-      if (!admin) return deny(({ '/api/upload/start': '上传', '/api/upload/chunk': '上传', '/api/upload/finish': '上传', '/api/staged/discard': '放弃已上传的包', '/api/install': '安装', '/api/rollback': '退回' })[path] ?? '做这个操作')
+      if (!admin && !othersInstall) return deny(({ '/api/upload/start': '上传', '/api/upload/chunk': '上传', '/api/upload/finish': '上传', '/api/staged/discard': '放弃已上传的包', '/api/install': '安装', '/api/rollback': '退回' })[path] ?? '做这个操作')
       if (!installEnabled) return fail(res, 403, '这个环境没有开安装（配置项 install: false），只能生成离线包')
 
+      // 名单外的账号不能顶掉、放弃、安装管理员已上传的包
+      const sg0 = state().staged
+      if (!admin && sg0 && !openRecord(sg0)) {
+        const what = ({ '/api/upload/start': '替换已上传的包', '/api/upload/chunk': '替换已上传的包', '/api/upload/finish': '替换已上传的包', '/api/staged/discard': '放弃已上传的包', '/api/install': '安装这个包' })[path]
+        if (what) return deny(what + '（它不是只含业务插件的包）')
+      }
+      // 同一时间只让一个人更新
+      const held = lockOf(), mine = !held || (held.by ?? null) === (who ?? null)
+      if (path === '/api/lock/release') {
+        if (!held) return send(res, 200, status(who))
+        if (!mine && !admin) return deny('让别人让出更新')
+        if (busy || state().pending || state().trial) return fail(res, 409, '现在不能让出：有操作在进行')
+        dropLock(); audit('lock-released', who, { holder: held.by ?? null })
+        return send(res, 200, status(who))
+      }
+      if (!mine) {
+        audit('lock-busy', who, { holder: held.by ?? null, what: path })
+        return fail(res, 409, '账号 ' + (held.by ?? '（认不出）') + ' 正在更新插件（' + held.at + ' 开始）。同一时间只能一个人更新，等 TA 装完或放弃；' + Math.round(lockIdleMs / 60000) + ' 分钟没有动作会自动让出', { lock: { by: held.by ?? null, at: held.at } })
+      }
       if (path === '/api/upload/start') {
         const body = await readJson(req), size = Number(body.size)
         if (!PACK_NAME.test(String(body.name ?? ''))) return fail(res, 400, '文件名要以 .tar.gz 结尾，只能有字母、数字、点、横线、下划线')
@@ -386,6 +456,7 @@ export function apply(ctx, config = {}) {
         const id = randomBytes(12).toString('hex'), file = join(uploadDir, id + '.part')
         createWriteStream(file, { flags: 'w', mode: 0o640 }).end()
         uploads.set(id, { name: body.name, size, file, by: who, t: Date.now() })
+        takeLock(who)
         return send(res, 200, { id, chunkBytes })
       }
       if (path === '/api/upload/chunk') {
@@ -400,6 +471,7 @@ export function apply(ctx, config = {}) {
         try {
           await pipeline(req, async function* (source) { for await (const c of source) { got += c.length; if (got > len) throw new Error('这一片比声明的长'); yield c } }, out)
         } catch (e) { return fail(res, 400, '这一片没收全：' + (e?.message ?? e), { size: statSync(up.file).size }) }
+        if (Date.now() - up.t > 30_000) takeLock(who)                               // 传得久的：隔一阵续一次，别被当成没动作
         up.t = Date.now()
         return send(res, 200, { size: have + got })
       }
@@ -409,21 +481,26 @@ export function apply(ctx, config = {}) {
         if (busy) return fail(res, 409, '正在' + busy + '，等它做完')
         if (state().pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
         busy = '校验上传的包'
+        takeLock(who)
         try {
-          const staged = await verifyAndStage(up)
+          const staged = await verifyAndStage(up, admin ? null : (m) => openManifest(m, adminOnly) ? null
+            : m.format === FORMAT_PLUGINS ? '上传含 ' + m.plugins.map((p) => String(p?.name)).filter((n) => adminOnlyName(n, adminOnly)).join('、') + ' 的包' : '上传全部插件的包')
           update((s) => { s.staged = staged })
+          takeLock(who)
           audit('upload', who, { name: staged.name, size: staged.size, sha256: staged.sha256, from: staged.manifest.instance, plugins: staged.manifest.plugins.length })
           busy = null
           return send(res, 200, status(who))
         } catch (e) {
-          audit('upload-rejected', who, { name: up.name, error: String(e?.message ?? e) })
           if (!existsSync(join(web.dir, DOT, 'staged')) && state().staged) update((s) => { s.staged = null })   // 合并到一半才发现不行的，先前暂存的也已经清掉了
+          if (!state().staged) dropLock()                                             // 没传成、也没有先前传好的：不占着
+          if (e?.denied) return deny(e.message)
+          audit('upload-rejected', who, { name: up.name, error: String(e?.message ?? e) })
           return fail(res, 422, String(e?.message ?? e))
         } finally { busy = null; uploads.delete(id); await rm(up.file, { force: true }).catch(() => {}) }
       }
       if (path === '/api/staged/discard') {
         if (busy || state().pending) return fail(res, 409, '现在不能放弃：有操作在进行')
-        dropStaged(); update((s) => { s.staged = null }); audit('discard', who)
+        dropStaged(); update((s) => { s.staged = null; s.lock = null }); audit('discard', who)
         return send(res, 200, status(who))
       }
       if (path === '/api/install' || path === '/api/rollback') {
@@ -433,10 +510,14 @@ export function apply(ctx, config = {}) {
         if (s.pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
         if (action === 'install' && (!s.staged || !existsSync(join(web.dir, DOT, 'staged')))) return fail(res, 409, '还没有上传并通过校验的包')
         if (action === 'rollback' && !hasPrev()) return fail(res, 409, '没有上一份可退')
+        // 名单外的账号：只能装只含业务插件的包；只能退掉这样的一次安装（现在装着的就是它），退别的会动到服务化插件
+        if (!admin && action === 'install' && !openRecord(s.staged)) return deny('安装这个包（它不是只含业务插件的包）')
+        if (!admin && action === 'rollback' && !openRecord(s.current)) return deny('退回（上一次装上的不是只含业务插件的包）')
         // 按插件的包是在「上传时的插件目录」的副本上合并的：之后这里又装过、卸过插件，照副本换上去会把那些改动冲掉
         if (action === 'install' && s.staged.kind === 'plugins' && s.staged.baseFingerprint !== fingerprint()) return fail(res, 409, '上传之后这里装着的插件有变化，请放弃这个包重新上传')
+        takeLock(who)
         update((st) => { st.pending = { action, by: who, at: new Date().toISOString() } })
-        audit(action, who, { pack: action === 'install' ? s.staged.name : (s.previous?.name ?? null) })
+        audit(action, who, action === 'install' ? packBrief(s.staged) : { ...packBrief(s.current), to: s.previous?.name ?? null })
         const restarting = restartSoon(action, who)
         return send(res, 202, { ...status(who), restarting })
       }
@@ -450,5 +531,5 @@ export function apply(ctx, config = {}) {
     // auth 不写：默认 required，登录了才能用
     wctx.effect(() => wctx.webServer.register({ kind: 'prefix', path: route, handler }), 'plugin-pack: routes')
   })
-  ctx.effect(() => () => { disposed = true; clearTimeout(confirmTimer) }, 'plugin-pack: timers')
+  ctx.effect(() => () => { disposed = true; clearTimeout(confirmTimer); clearTimeout(reportTimer) }, 'plugin-pack: timers')
 }

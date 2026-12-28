@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { adminOnlyName, closureOf, insertBundle, isAdminAccount, patchRefs, resolveFrom } from '../lib/partial.mjs'
+import { adminOnlyName, closureOf, insertBundle, isAdminAccount, lockHolder, openManifest, patchRefs, resolveFrom } from '../lib/partial.mjs'
 
 function tree(files) {
   const web = mkdtempSync(join(tmpdir(), 'plugin-pack-partial-'))
@@ -130,6 +130,31 @@ test('两级权限：默认只有管理员能打包的是 @dsh-serve/ 下的插�
   assert.equal(adminOnlyName('@dsh-serve-x/a'), false)
   assert.equal(adminOnlyName('@acme/dsh-plugin-biz', ['@acme/']), true)
   assert.equal(adminOnlyName('@dsh-serve/dsh-plugin-client-api', []), false)
+})
+test('两级权限：名单外的账号能装的只有按插件的包、且里面全是业务插件', () => {
+  const m = (names, format = 2) => ({ format, plugins: names.map((name) => ({ name, version: '1.0.0' })) })
+  assert.equal(openManifest(m(['@acme/dsh-plugin-biz'])), true)
+  assert.equal(openManifest(m(['@acme/dsh-plugin-biz', '@acme/b'])), true)
+  assert.equal(openManifest(m(['@acme/dsh-plugin-biz', '@dsh-serve/dsh-plugin-client-api'])), false)
+  assert.equal(openManifest(m(['@acme/dsh-plugin-biz'], 1)), false, '全部插件的包不算')
+  assert.equal(openManifest(m([])), false)
+  assert.equal(openManifest({ format: 2, plugins: [{}] }), false)
+  assert.equal(openManifest({ format: 2 }), false)
+  assert.equal(openManifest(null), false)
+  assert.equal(openManifest(undefined), false)
+  assert.equal(openManifest(m(['@acme/dsh-plugin-biz']), ['@acme/']), false, '前缀可以换')
+})
+test('占用：没动作超过时限就让出；有装到一半的不看时间；记录坏了当没人占', () => {
+  const now = Date.parse('2026-01-01T00:10:00Z'), lock = { by: '甲', at: '2026-01-01T00:00:00Z', touched: '2026-01-01T00:05:00Z' }
+  assert.equal(lockHolder(lock, { now, idleMs: 600_000 }), lock)
+  assert.equal(lockHolder(lock, { now, idleMs: 300_000 }), null, '正好到时限就让出')
+  assert.equal(lockHolder(lock, { now, idleMs: 60_000 }), null)
+  assert.equal(lockHolder(lock, { now, idleMs: 60_000, active: true }), lock)
+  assert.equal(lockHolder(null, { now }), null)
+  assert.equal(lockHolder(undefined, { now, active: true }), null)
+  assert.equal(lockHolder({ by: '甲' }, { now }), null)
+  assert.equal(lockHolder({ by: '甲', touched: 'x' }, { now }), null)
+  assert.equal(lockHolder({ by: null, at: lock.at, touched: lock.touched }, { now }).by, null, '认不出账号的也能占')
 })
 
 // 回归：0.1.0～0.3.0 这个头叫 x-dsh-serve-plugin-pack，登录代理会删掉客户端带来的 x-dsh-serve-*，经代理打开页面时写操作全部 403

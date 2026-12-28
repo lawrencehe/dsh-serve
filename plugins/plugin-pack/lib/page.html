@@ -23,7 +23,7 @@ progress{width:260px;height:10px}p{margin:4px 0}
 
 <section class="card"><h2>现在装着的插件</h2>
 <p class="dim">「来源」是装的时候用的地址，带提交号的会单独列出。站点自己的配置（模型、各插件的地址和密钥）不在这张表里，也不会进离线包。</p>
-<p class="hide" id="limited"><b>当前账号不是管理员</b>：这里只列出你可以打包的插件，平台自带的服务化插件不在表里。生成全部插件的包、上传、安装、退回要找管理员。</p>
+<p class="hide" id="limited"><b>当前账号不是管理员</b>：这里只列出你可以打包的插件，平台自带的服务化插件不在表里。生成全部插件的包，以及上传、安装、退回含平台插件的包要找管理员。</p>
 <table id="plugins"></table></section>
 
 <section class="card"><h2>生成离线包</h2>
@@ -34,10 +34,16 @@ progress{width:260px;height:10px}p{margin:4px 0}
 
 <section class="card" id="installCard"><h2>上传并安装</h2>
 <p class="dim">在不能联网的环境上做：上传别处生成的离线包，校验通过后安装。安装是<b>整份替换</b>上面的插件（这里的站点配置保留），dsh 会重启约半分钟，正在生成的回答会断。</p>
+<p class="hide" id="installLimited"><b>当前账号不是管理员</b>：只能上传、安装「只生成勾选的插件」打出来、且只含业务插件的包；装上以后发现有问题可以自己退回这一次。</p>
+<p class="hide" id="stagedHidden">管理员已经上传了一个包等着安装，这时不能再上传，找管理员安装或放弃它。</p>
 <div class="row"><input type="file" id="file" accept=".gz,.tgz,application/gzip"><button id="upload">上传并校验</button><progress id="prog" class="hide" max="100" value="0"></progress><span id="uploadState"></span></div>
 <div id="staged" class="hide"></div></section>
 
 <section class="card" id="prevCard"><h2>上一份</h2><div id="prev"></div></section>
+
+<section class="card"><h2>更新记录</h2>
+<p class="dim">最近的安装和退回：谁、什么时候、哪个包、成没成。退回撤掉的是<b>最近一次安装</b>，不一定是你自己装的那一次，点之前先看这里。</p>
+<table id="history"></table></section>
 </main>
 <script>
 const $ = (id) => document.getElementById(id)
@@ -86,17 +92,23 @@ function render() {
   if (waitingRestart || st.pending) banner = '<div class="banner wait">' + (st.pending?.action === 'rollback' ? '正在退回上一份' : '正在安装') + '：dsh 重启中，这个页面会自己恢复，不用刷新。</div>'
   else if (st.trial) banner = '<div class="banner wait">新的插件包已经换上，正在确认 dsh 正常启动（几十秒）。这段时间不要重启。</div>'
   else if (st.last) banner = '<div class="banner ' + (st.last.ok ? 'ok' : 'bad') + '">' + esc(when(st.last.at)) + '　' + esc(st.last.message) + (st.last.pack ? '（' + esc(st.last.pack) + '）' : '') + (st.last.by ? '　操作人：' + esc(st.last.by) : '') + '</div>'
+  const lk = st.lock, lockedOut = !!lk && !lk.mine
+  if (lockedOut) banner = '<div class="banner wait">账号 ' + esc(lk.by ?? '（认不出）') + ' 正在更新插件（' + esc(when(lk.at)) + ' 开始）。同一时间只能一个人更新：等 TA 装完或放弃，' + Math.round(lk.idleMs / 60000) + ' 分钟没有动作会自动让出。' + (admin && st.adminsConfigured ? '　<button id="unlock">让 TA 让出</button>' : '') + '</div>' + banner
   $('banner').innerHTML = banner
+  if ($('unlock')) $('unlock').onclick = async () => { if (!confirm('让 ' + (lk.by ?? '对方') + ' 让出更新？TA 已上传的包还在，之后谁都可以接着操作。')) return; try { st = await call('/api/lock/release', { method: 'POST' }); render() } catch (e) { alert(e.message) } }
   const ex = st.export
   $('export').disabled = !!st.busy
   $('exportState').innerHTML = !ex ? '' : ex.status === 'building' ? '打包中……（几十秒到几分钟，看插件多少）'
     : ex.status === 'failed' ? '<span style="color:var(--red)">失败：' + esc(ex.error) + '</span>'
     : '<a href="' + base + '/api/export/download?id=' + encodeURIComponent(ex.id) + '"><b>下载 ' + esc(ex.name) + '</b></a>　' + (ex.plugins ? '只含 ' + ex.plugins.length + ' 个插件：' + esc(ex.plugins.join('、')) : '全部插件') + '　' + mb(ex.size) + '　<span class="dim">校验值 </span><span class="mono">' + esc(ex.sha256) + '</span>　<span class="dim">' + esc(when(ex.at)) + (ex.by ? ' ' + esc(ex.by) : '') + '</span>'
   if (ex?.status === 'ready' && lastExportId === ex.id) { lastExportId = null; location.href = base + '/api/export/download?id=' + encodeURIComponent(ex.id) }
-  $('installCard').classList.toggle('hide', !st.installEnabled || !admin)
-  $('prevCard').classList.toggle('hide', !st.installEnabled || !admin)
-  const locked = !!st.busy || !!st.pending || waitingRestart || uploading
-  $('upload').disabled = locked
+  const canInstall = st.installEnabled && (st.installAllowed ?? admin)
+  $('installCard').classList.toggle('hide', !canInstall)
+  $('prevCard').classList.toggle('hide', !canInstall)
+  $('installLimited').classList.toggle('hide', admin)
+  $('stagedHidden').classList.toggle('hide', !st.stagedHidden)
+  const locked = !!st.busy || !!st.pending || waitingRestart || uploading || lockedOut
+  $('upload').disabled = locked || !!st.stagedHidden
   const sg = st.staged
   $('staged').classList.toggle('hide', !sg)
   if (sg) {
@@ -111,11 +123,15 @@ function render() {
     $('install').onclick = () => act('install', '确认安装？\n\n' + (sg.kind === 'plugins' ? '会换掉（或加上）包里的 ' + m.plugins.length + ' 个插件，其余不动；' : '会用这个包整份替换现在的插件；') + 'dsh 重启约半分钟，所有人的页面会短暂断开，正在生成的回答会断。')
     $('discard').onclick = async () => { try { st = await call('/api/staged/discard', { method: 'POST' }); render() } catch (e) { alert(e.message) } }
   }
-  const pv = st.previous
+  const pv = st.previous, ud = st.undo
+  const packText = (r) => r.plugins ? r.plugins.join('、') : r.pluginCount ? '全部插件（' + r.pluginCount + ' 个）' : ''
+  const undoText = ud ? (ud.by ?? '（不知道是谁）') + (ud.at ? ' 在 ' + when(ud.at) : '') + ' 装上的 ' + (ud.pack ?? '那一份') + (packText(ud) ? '：' + packText(ud) : '') : ''
+  $('history').innerHTML = '<tr><th>时间</th><th>操作人</th><th>操作</th><th>包和插件</th><th>结果</th></tr>' + ((st.history ?? []).length ? st.history.map((h) => '<tr><td>' + esc(when(h.at)) + '</td><td>' + esc(h.by ?? '') + '</td><td>' + (h.action === 'rollback' ? '退回（撤掉右边这一份）' : '安装') + '</td><td><span class="mono">' + esc(h.pack ?? '') + '</span>' + (packText(h) ? '<br>' + esc(packText(h)) : '') + '</td><td>' + (h.ok ? '<span class="tag add">成功</span>' : '<span class="tag del">失败</span> ' + esc(h.message ?? '')) + '</td></tr>').join('') : '<tr><td colspan="5" class="dim">还没有记录</td></tr>')
   $('prev').innerHTML = pv
-    ? '<p>上一次安装之前的那一份还留着' + (pv.name ? '（' + esc(pv.name) + '）' : '（最初装的那一份）') + '，新装的有问题可以退回去。</p><div class="row"><button class="danger" id="rollback"' + (locked ? ' disabled' : '') + '>退回上一份（dsh 会重启）</button></div>'
+    ? '<p>上一次安装之前的那一份还留着' + (pv.name ? '（' + esc(pv.name) + '）' : '（最初装的那一份）') + '，新装的有问题可以退回去。</p>' + (ud ? '<p><b>现在点退回，撤掉的是：' + esc(undoText) + '</b></p>' : '') + '<div class="row"><button class="danger" id="rollback"' + (locked ? ' disabled' : '') + '>退回上一份（dsh 会重启）</button></div>'
+    : st.previousLocked ? '<p class="dim">上一份还留着，但上一次装上的不是只含业务插件的包，退回要找管理员。</p>'
     : '<p class="dim">没有上一份。装过一次以后，这里可以退回安装之前的那一份。</p>'
-  if (pv) $('rollback').onclick = () => act('rollback', '确认退回上一份？\n\ndsh 重启约半分钟，所有人的页面会短暂断开。')
+  if (pv) $('rollback').onclick = () => act('rollback', '确认退回上一份？\n\n' + (ud ? '会撤掉：' + undoText + '\n' + (ud.by && st.account && ud.by !== st.account ? '注意：这一份不是你装的。\n' : '') + '\n' : '') + 'dsh 重启约半分钟，所有人的页面会短暂断开。')
 }
 async function refresh() {
   try { st = await call('/api/status'); if (waitingRestart && !st.pending) waitingRestart = false; $('tick').textContent = ''; render() }
