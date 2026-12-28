@@ -4,6 +4,18 @@
 set -eu
 # dsh 的凭据插件拒绝读权限过宽的 .credentials.yaml（K8S fsGroup 递归改权限会把它改成 660，结果是全站 401），启动前收紧
 [ -f "${DSH_HOME:-$HOME/.dsh}/.credentials.yaml" ] && chmod 600 "${DSH_HOME:-$HOME/.dsh}/.credentials.yaml"
+# >>> plugin-pack
+# 插件离线包（plugins/plugin-pack）：有等着生效的安装或退回、上次换到一半、或上次换上的包没被确认时，在 dsh 启动前把插件目录换好。
+# 脚本用已装插件里带的那份（node 先把它读进内存再执行，换目录不影响它）；换到一半时它可能在 out / in / prev 里，依次找。
+# 没装这个插件、或从没用过这个功能（没有 state.json）时什么都不做。出错不拦启动。
+PLUGIN_PACK_PROFILE="${DSH_HOME:-$HOME/.dsh}/profiles/${DSH_SERVE_PLUGIN_PACK_PROFILE:-web}"
+if [ -f "$PLUGIN_PACK_PROFILE/.plugin-pack/state.json" ]; then
+  for d in "$PLUGIN_PACK_PROFILE" "$PLUGIN_PACK_PROFILE/.plugin-pack/out" "$PLUGIN_PACK_PROFILE/.plugin-pack/in" "$PLUGIN_PACK_PROFILE/.plugin-pack/prev"; do
+    f="$d/node_modules/@dsh-serve/dsh-plugin-plugin-pack/lib/apply.mjs"
+    if [ -f "$f" ]; then node "$f" || true; break; fi
+  done
+fi
+# <<< plugin-pack
 HOST_IP="${POD_IP:-$(hostname -i | awk '{print $1}')}"
 PORT="${DSH_PORT:?镜像或清单里要有 DSH_PORT}"
 case "$HOST_IP" in

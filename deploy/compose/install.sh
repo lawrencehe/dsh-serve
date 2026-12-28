@@ -250,7 +250,7 @@ const n=new Set(d(process.argv[2]));console.log(d(process.argv[1]).filter(x=>!n.
   if [ -n "$extra" ]; then
     echo "现在装着、新包里没有的插件：$extra"
     case " ${ARGS[*]:-} " in *" --force "*) echo "加了 --force：继续，升级后这些插件要重新装" ;;
-      *) die "升级会丢掉上面这些插件。让出包的人把它们预装进新包，或者加 --force 继续（升级后在工作台重新装）" ;; esac
+      *) die "升级会丢掉上面这些插件。让出包的人把它们预装进新包，或者加 --force 继续（升级后在工作台的 /plugin-pack/ 页面把插件离线包再上传安装一次）" ;; esac
   fi
   if [ "$old_rel" != "$new_rel" ]; then
     docker run --rm --network none -u 1000 -v "$H/data/releases:/r" --entrypoint sh "$new_img" -c \

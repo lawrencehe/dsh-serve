@@ -1,0 +1,184 @@
+#!/usr/bin/env node
+/**
+ * plugin-pack 的目标域题目：在一个环境把装好的插件打成离线包，拿到另一个环境上传、安装、退回。
+ * 两套真实的 dsh：src 多装了一个插件（fixtures/inspect），dst 没有。「容器重新拉起」由题目代替：等 dsh 自己退出，跑入口脚本会跑的 lib/apply.mjs，再启动。
+ *   DSH_BIN=<目标版本的 dsh> node tests/e2e/plugin-pack.mjs [--keep]
+ */
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { createEnv, ROOT, sleep, until } from './harness.mjs'
+
+const KEY = 'e2e-proxy-key-0123456789-0123456789-abcdef'
+const SECRET = 'site-secret-must-not-ship-8d1f'
+const EXTRA = '@dsh-serve/e2e-inspect', SELF = '@dsh-serve/dsh-plugin-plugin-pack'
+const cfg = (more = '') => '- id: dsh-serve-plugin-pack\n  config: {confirmDelayMs: 1500, restartDelayMs: 100, chunkBytes: 65536' + more + '}\n'
+let srcCfg = cfg()
+const src = await createEnv({ name: 'plugin-pack-src', plugins: ['proxy-auth', 'plugin-pack', '../tests/e2e/fixtures/inspect'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => srcCfg + '# ' + SECRET + '\n' })
+const dst = await createEnv({ name: 'plugin-pack-dst', plugins: ['proxy-auth', 'plugin-pack'], env: { DSH_SERVE_PROXY_KEY: KEY }, patch: () => cfg() + '# dst-site-config\n' })
+const { check, section } = src
+
+const login = { 'x-dsh-serve-proxy-auth': KEY, 'x-dsh-serve-user': encodeURIComponent('研发甲') }
+const W = { ...login, 'x-dsh-serve-plugin-pack': '1' }
+async function api(env, path, { method = 'GET', headers = login, body } = {}) {
+  const r = await fetch(env.base + '/plugin-pack' + path, { method, headers, body })
+  const buf = Buffer.from(await r.arrayBuffer()); let json; try { json = JSON.parse(buf.toString()) } catch { json = undefined }
+  return { status: r.status, json, buf, headers: r.headers }
+}
+const post = (env, path, body, headers = W) => api(env, path, { method: 'POST', headers: body === undefined ? headers : { ...headers, 'content-type': typeof body === 'string' ? 'application/json' : 'application/octet-stream' }, body })
+const names = (list) => (list ?? []).map((p) => p.name)
+async function upload(env, name, buf, chunk = 65536) {
+  const start = await post(env, '/api/upload/start', JSON.stringify({ name, size: buf.length }))
+  if (start.status !== 200) return start
+  for (let off = 0; off < buf.length; off += chunk) {
+    const r = await post(env, '/api/upload/chunk?id=' + start.json.id + '&offset=' + off, buf.subarray(off, off + chunk))
+    if (r.status !== 200) return r
+  }
+  return post(env, '/api/upload/finish?id=' + start.json.id)
+}
+// 入口脚本里「启动前换目录」的那一段，原样拿出来跑：它用的是环境里已装插件带的 apply.mjs，不是仓库里的
+const entry = readFileSync(join(ROOT, 'deploy/entrypoint.sh'), 'utf8')
+const snippet = entry.slice(entry.indexOf('# >>> plugin-pack'), entry.indexOf('# <<< plugin-pack'))
+if (!snippet.includes('apply.mjs')) throw new Error('deploy/entrypoint.sh 里找不到 plugin-pack 那一段')
+const runApply = (env) => spawnSync('sh', ['-eu', '-c', snippet], { env: { PATH: process.env.PATH, HOME: env.home, DSH_HOME: env.dshHome }, encoding: 'utf8' })
+/** dsh 自己退出 → 入口脚本换目录 → 再启动 */
+async function restartLikeContainer(env, { startAfter = true } = {}) {
+  const done = await Promise.race([env.child.exited, sleep(20000).then(() => null)])
+  const out = runApply(env)
+  if (startAfter) await env.start()
+  return { exited: !!done, apply: out.stdout + out.stderr }
+}
+const tar = (args, cwd) => execFileSync('tar', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 })
+
+let failed
+try {
+  await Promise.all([src.start(), dst.start()])
+
+  section('1 要登录；写操作要带专门的请求头')
+  check('没登录：页面和接口都是 401', (await api(src, '/', { headers: {} })).status === 401 && (await api(src, '/api/status', { headers: {} })).status === 401 && (await api(src, '/api/export/download?id=x', { headers: {} })).status === 401)
+  const page = await api(src, '/')
+  check('登录后打开页面', page.status === 200 && page.buf.toString().includes('插件离线包'))
+  const st0 = (await api(src, '/api/status')).json
+  check('状态里有 dsh 版本和现在装着的插件（带版本）', !!st0?.dshVersion && names(st0.plugins).includes(EXTRA) && names(st0.plugins).includes(SELF) && st0.plugins.every((p) => p.version), JSON.stringify(st0?.plugins))
+  check('写操作不带请求头 x-dsh-serve-plugin-pack：403，什么都没做', (await post(src, '/api/export', undefined, login)).status === 403 && (await api(src, '/api/status')).json.export === null)
+  check('别的方法 405，别的路径 404', (await api(src, '/api/status', { method: 'DELETE' })).status === 405 && (await api(src, '/api/nope')).status === 404)
+
+  section('2 生成离线包')
+  const started = await post(src, '/api/export')
+  check('点生成：立即返回，后台打包', started.status === 202 && started.json.export.status === 'building', started.status + ' ' + JSON.stringify(started.json?.export))
+  const ready = await until(async () => { const s = (await api(src, '/api/status')).json; return s.export.status !== 'building' && s }, 120000, '打包')
+  check('打包完成', ready.export.status === 'ready' && ready.export.size > 0, JSON.stringify(ready.export))
+  const dl = await api(src, '/api/export/download?id=' + ready.export.id)
+  const good = dl.buf, goodName = ready.export.name
+  const sha = createHash('sha256').update(good).digest('hex')
+  check('下载到的文件和页面上的校验值一致，文件名里带校验值前 8 位', dl.status === 200 && sha === ready.export.sha256 && goodName === 'dsh-plugin-pack-' + goodName.slice(16, 31) + '-' + sha.slice(0, 8) + '.tar.gz' && String(dl.headers.get('content-disposition')).includes(goodName), goodName)
+  check('别的编号下载不到', (await api(src, '/api/export/download?id=nope')).status === 404)
+  const scratch = join(src.work, 'scratch'); mkdirSync(scratch)
+  writeFileSync(join(scratch, 'good.tar.gz'), good)
+  const listing = tar(['-tzf', 'good.tar.gz'], scratch).toString().split('\n')
+  check('包里有清单、package.json 和插件本体', listing.includes('manifest.json') && listing.includes('web/package.json') && listing.includes('web/node_modules/@dsh-serve/dsh-plugin-plugin-pack/package.json') && listing.includes('web/node_modules/@dsh-serve/e2e-inspect/index.js'))
+  check('站点配置、插件管理器日志、本功能的状态不进包', !listing.some((n) => /^web\/(cordis\.patch\.yml|\.plugin-manager|\.plugin-pack)(\/|$)/.test(n)))
+  check('包里搜不到站点配置里的内容', !gunzipSync(good).includes(SECRET))
+  const manifest = JSON.parse(tar(['-xzOf', 'good.tar.gz', 'manifest.json'], scratch).toString())
+  check('清单记了 dsh 版本、平台、谁生成的、每个插件的版本', manifest.format === 1 && manifest.dshVersion === st0.dshVersion && manifest.platform === process.platform && manifest.createdBy === '研发甲' && manifest.plugins.find((p) => p.name === EXTRA)?.version === '0.0.0', JSON.stringify(manifest).slice(0, 300))
+
+  section('3 上传和校验（装之前什么都不变）')
+  check('文件名不对、大小不对：400', (await post(dst, '/api/upload/start', JSON.stringify({ name: '../x.tar.gz', size: 10 }))).status === 400 && (await post(dst, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 0 }))).status === 400)
+  { const s = await post(dst, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 1000 }))
+    const r = await post(dst, '/api/upload/chunk?id=' + s.json.id + '&offset=500', Buffer.alloc(100))
+    check('分片位置对不上：409，并告诉已经收到多少', r.status === 409 && r.json.size === 0, r.status + ' ' + JSON.stringify(r.json))
+    check('没传完就结束：拒绝', (await post(dst, '/api/upload/finish?id=' + s.json.id)).status === 422) }
+  const up = await upload(dst, goodName, good)
+  check('分片上传、校验通过，进暂存', up.status === 200 && up.json.staged?.name === goodName && up.json.staged.shaChecked === true && up.json.staged.sha256 === sha && up.json.staged.by === '研发甲', up.status + ' ' + JSON.stringify(up.json).slice(0, 300))
+  check('暂存里的清单能看到要新增的插件；现在装着的没变', names(up.json.staged?.manifest.plugins).includes(EXTRA) && !names(up.json.plugins).includes(EXTRA))
+  const flipped = Buffer.from(good); flipped[Math.floor(flipped.length / 2)] ^= 0xff
+  const bad1 = await upload(dst, goodName, flipped)
+  check('传坏的文件（中间一个字节变了）：拒绝，说校验值对不上', bad1.status === 422 && /校验值/.test(bad1.json.error), bad1.status + ' ' + bad1.json?.error)
+  // 改清单重新打的包：文件名里不带校验值，靠清单和路径检查拦
+  const remake = (label, edit, extraArgs = []) => {
+    const d = join(scratch, label); rmSync(d, { recursive: true, force: true }); mkdirSync(d)
+    tar(['-xzf', join(scratch, 'good.tar.gz'), '-C', d])
+    const m = JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')); edit(m, d)
+    writeFileSync(join(d, 'manifest.json'), JSON.stringify(m))
+    tar(['-czf', join(scratch, label + '.tar.gz'), ...extraArgs, 'manifest.json', 'web'], d)
+    return readFileSync(join(scratch, label + '.tar.gz'))
+  }
+  const r2 = await upload(dst, 'other-version.tar.gz', remake('other-version', (m) => { m.dshVersion = '0.0.1' }))
+  check('别的 dsh 版本上生成的包：拒绝', r2.status === 422 && /版本必须一致/.test(r2.json.error), r2.json?.error)
+  const r3 = await upload(dst, 'other-arch.tar.gz', remake('other-arch', (m) => { m.arch = 'made-up' }))
+  check('别的平台的包：拒绝', r3.status === 422 && /made-up/.test(r3.json.error), r3.json?.error)
+  const r4 = await upload(dst, 'no-self.tar.gz', remake('no-self', (m) => { m.plugins = m.plugins.filter((p) => p.name !== SELF) }))
+  check('包里没有本插件（装了就没法再装、再退）：拒绝', r4.status === 422 && /没法再安装或退回/.test(r4.json.error), r4.json?.error)
+  const r5 = await upload(dst, 'escape.tar.gz', remake('escape', (_m, d) => writeFileSync(join(d, 'evil'), 'x'), ['-P', '--transform=s,^evil$,web/../../evil,', 'evil']))
+  check('包里有往外跳的路径：拒绝，外面没有多出文件', r5.status === 422 && /不该有的路径/.test(r5.json.error) && !existsSync(join(dst.dshHome, 'profiles/evil')) && !existsSync(join(dst.dshHome, 'evil')), r5.json?.error)
+  const r6 = await upload(dst, 'stray.tar.gz', remake('stray', (_m, d) => writeFileSync(join(d, 'stray'), 'x'), ['stray']))
+  check('包里有三处之外的东西：拒绝', r6.status === 422 && /不该有的路径/.test(r6.json.error), r6.json?.error)
+  const r7 = await upload(dst, 'not-a-tar.tar.gz', Buffer.from('this is not a tarball'))
+  check('不是 tar.gz：拒绝', r7.status === 422, r7.json?.error)
+  const after = (await api(dst, '/api/status')).json
+  check('这些被拒的上传都没动到先前通过校验的那个包，也没动现在装着的', after.staged?.sha256 === sha && !names(after.plugins).includes(EXTRA) && after.pending === null)
+
+  section('4 安装：dsh 自己重启，启动前换好目录，起来后确认')
+  check('安装不带请求头：403，没有重启', (await post(dst, '/api/install', undefined, login)).status === 403 && (await api(dst, '/api/status')).json.pending === null)
+  const inst = await post(dst, '/api/install')
+  check('点安装：记下等着生效，告诉页面要重启', inst.status === 202 && inst.json.restarting === true && inst.json.pending?.action === 'install' && inst.json.pending.by === '研发甲', inst.status + ' ' + JSON.stringify(inst.json?.pending))
+  const re1 = await restartLikeContainer(dst)
+  check('dsh 自己退出了；入口脚本换上了新目录', re1.exited && /已换上/.test(re1.apply), JSON.stringify(re1))
+  const s1 = (await api(dst, '/api/status')).json
+  check('重启后装着的就是包里的插件', names(s1.plugins).includes(EXTRA) && JSON.stringify(names(s1.plugins)) === JSON.stringify(names(manifest.plugins)), JSON.stringify(names(s1.plugins)))
+  check('刚起来时还在等确认', s1.trial?.action === 'install' || s1.last?.ok === true, JSON.stringify({ trial: s1.trial, last: s1.last }))
+  const s2 = await until(async () => { const s = (await api(dst, '/api/status')).json; return !s.trial && s }, 15000, '确认')
+  check('过了确认时间：记为装成，留着上一份可退', s2.last?.ok === true && s2.last.action === 'install' && s2.last.pack === goodName && s2.previous !== null && s2.staged === null && s2.current?.name === goodName, JSON.stringify(s2.last))
+  const patch = readFileSync(dst.patchFile, 'utf8')
+  check('这边的站点配置原样保留，没有被包里的换掉', patch.includes('dst-site-config') && !patch.includes(SECRET) && patch.includes(String(dst.model.port)))
+  const auditLog = readFileSync(join(dst.dshHome, 'logs/plugin-pack.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+  check('操作记录里有谁上传、谁安装、被拒的上传和确认', ['upload', 'upload-rejected', 'install', 'restart', 'confirmed'].every((e) => auditLog.some((r) => r.event === e)) && auditLog.find((r) => r.event === 'install').by === '研发甲', [...new Set(auditLog.map((r) => r.event))].join(','))
+
+  section('5 退回上一份')
+  const rb = await post(dst, '/api/rollback')
+  const re2 = await restartLikeContainer(dst)
+  const s3 = (await api(dst, '/api/status')).json
+  check('点退回：重启后回到安装之前的插件', rb.status === 202 && re2.exited && /已退回/.test(re2.apply) && !names(s3.plugins).includes(EXTRA) && names(s3.plugins).includes(SELF), JSON.stringify(names(s3.plugins)))
+  check('退回记为成功，不需要再等确认；被退掉的那份成了「上一份」', s3.last?.action === 'rollback' && s3.last.ok === true && s3.trial === null && s3.previous?.name === goodName, JSON.stringify(s3.last))
+  check('没有通过校验的包时点安装：409', (await post(dst, '/api/install')).status === 409)
+
+  section('6 换上以后没等到确认就又重启：自动退回')
+  const up2 = await upload(dst, goodName, good)
+  const inst2 = await post(dst, '/api/install')
+  const re3 = await restartLikeContainer(dst, { startAfter: false })          // 换上了，但 dsh 没起来（这里干脆不启动）
+  const second = runApply(dst)                                                // 容器又被拉起一次
+  await dst.start()
+  const s4 = (await api(dst, '/api/status')).json
+  check('自动换回上一份', up2.status === 200 && inst2.status === 202 && /已换上/.test(re3.apply) && /自动退回/.test(second.stdout) && !names(s4.plugins).includes(EXTRA), second.stdout + second.stderr)
+  check('页面上能看到这次没装成和原因；坏的那份不留作「上一份」', s4.last?.ok === false && s4.last.rolledBack === true && s4.last.pack === goodName && s4.previous === null && s4.trial === null, JSON.stringify(s4.last))
+  await sleep(2500)
+  check('之后正常运行，不会再被当成没确认', (await api(dst, '/api/status')).json.last.ok === false && runApply(dst).stdout === '')
+
+  section('7 换到一半进程被杀：入口脚本仍找得到换目录的脚本，接着换完')
+  const up3 = await upload(dst, goodName, good)
+  const inst3 = await post(dst, '/api/install')
+  await Promise.race([dst.child.exited, sleep(20000)])
+  const { applyOnStart } = await import(join(dst.dshHome, 'profiles/web/node_modules', SELF, 'lib/apply.mjs'))
+  let killedAt = null
+  try { applyOnStart(dst.dshHome, 'web', { fault: (l) => { if (l === '1:web:node_modules') { killedAt = l; throw new Error('killed') } } }) } catch { /* 模拟被杀 */ }
+  check('打断在 node_modules 刚被挪走的位置：这时现行目录里没有插件了', up3.status === 200 && inst3.status === 202 && killedAt !== null && !existsSync(join(dst.dshHome, 'profiles/web/node_modules')))
+  const resumed = runApply(dst)
+  await dst.start()
+  const s6 = await until(async () => { const s = (await api(dst, '/api/status')).json; return !s.trial && s }, 15000, '确认')
+  check('再启动：接着换完，装上并确认', /已换上/.test(resumed.stdout) && names(s6.plugins).includes(EXTRA) && s6.last?.ok === true, resumed.stdout + resumed.stderr + JSON.stringify(s6.last))
+
+  section('8 只开生成、不开安装的环境')
+  await src.stop()
+  srcCfg = cfg(', install: false'); src.writePatch()
+  await src.start()
+  const s5 = (await api(src, '/api/status')).json
+  check('状态里标明没有开安装；上传、安装、退回都是 403', s5.installEnabled === false && (await post(src, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 10 }))).status === 403 && (await post(src, '/api/install')).status === 403 && (await post(src, '/api/rollback')).status === 403)
+  check('生成照常', (await post(src, '/api/export')).status === 202)
+  await until(async () => (await api(src, '/api/status')).json.export.status !== 'building', 120000, '打包')
+
+  failed = await src.finish()
+} catch (error) { failed = await src.finish(error) }
+await dst.finish()
+process.exit(failed ? 1 : 0)

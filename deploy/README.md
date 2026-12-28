@@ -276,6 +276,12 @@ deploy/plugin-release.sh adopt                               # 把这个初始�
 - 装 Git 插件前 dsh 先用 `git ls-remote` 测连通；集群到 Git 主机时快时慢，所以 `deploy.patch.yml` 把超时放到了 60 秒。失败原因看 NAS 上 `profiles/web/.plugin-manager/logs/*/`。
 - 网页「插件 → 添加插件」里的镜像源是 **npm 源**：用 Git 地址装时，插件本身仍从 Git 拉，镜像源只管它依赖的 npm 包。
 
+### 环境不能联网：插件离线包
+
+环境访问不了 Git 仓库和 npm 源时，上面的 `dsh plugin add` 和网页上的安装都用不了。用插件 `plugin-pack`：在一个能联网、已经把插件装好的环境打开 `/plugin-pack/` 点「生成离线包」，把下载的文件搬到目标环境，在它的 `/plugin-pack/` 页面上传、核对、安装；有问题可以退回上一份。两边的 dsh 版本要完全一致。整体做法见 [docs/DSH-Serve.md](../docs/DSH-Serve.md) 第五节「插件怎么进到一个环境」，细节见 [plugins/plugin-pack](../plugins/plugin-pack/README.md)。
+
+多个实例共用一个版本目录时不要用它的安装功能（配置 `install: false`），换插件用下面的版本目录切换。
+
 ### 按版本发布和回退
 
 正式发布不要直接在线上装：`plugin-release.sh new` 在临时 Pod 里从当前版本复制出一个新版本目录、装好插件、检查配置能展开、插件齐全、能启动，全程不影响线上；`switch <版本> --yes` 改写环境文件的 `DSH_SERVE_RELEASE`、重新渲染并发布（会重启 dsh）。回退就是 `switch` 回旧版本。

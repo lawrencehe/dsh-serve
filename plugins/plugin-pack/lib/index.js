@@ -1,0 +1,340 @@
+/**
+ * @dsh-serve/dsh-plugin-plugin-pack：插件离线包。说明见本目录 README.md 和仓库 docs/DSH-Serve.md。
+ *
+ * 解决的问题：目标环境不能联网时，在工作台网页上装不了插件（dsh 的插件管理器每装一个都要向 npm 源核对全部依赖）。
+ * 做法：不在目标环境上装，而是把一个能联网的环境里**已经装好**的插件目录原样打包，拿到目标环境换上。
+ *   - 生成：把 profile 目录（node_modules、package.json、锁文件）和 local-plugins 打成一个 tar.gz，带一份清单。站点配置不进包。
+ *   - 上传：分片收下，校验（校验值、清单、dsh 版本、路径），解到暂存目录。
+ *   - 安装 / 退回：只记一个「等着生效」的标记，然后让 dsh 退出；容器重新拉起时由 lib/apply.mjs 在 dsh 启动前把目录换好。
+ *   - 确认：换上以后本插件起来并等过 confirmDelayMs，才算装成；没等到就又重启的，apply.mjs 自动换回上一份。
+ * 页面和接口挂在 route（默认 /plugin-pack）下，按 dsh 的默认规则要登录。写操作另要带请求头 x-dsh-serve-plugin-pack: 1（别的网站的页面带不上）。
+ */
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { hostname } from 'node:os'
+import { dirname, join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { DOT, KEEP, readState, rootsOf, stateFileOf, writeState } from './apply.mjs'
+
+export const name = 'dsh-serve-plugin-pack'
+const PAGE = new URL('./page.html', import.meta.url)
+const SELF = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const FORMAT = 1
+const HEADER = 'x-dsh-serve-plugin-pack'
+const PACK_NAME = /^[A-Za-z0-9._-]{1,120}\.tar\.gz$/
+
+/** 正在运行的 dsh 的版本：镜像里有 DSH_VERSION；没有就从可执行文件往上找 @deepseek-ai/dsh 的 package.json */
+export function runningDshVersion(argv1 = process.argv[1], env = process.env) {
+  if (env.DSH_VERSION) return env.DSH_VERSION
+  try {
+    let dir = dirname(realpathSync(argv1))
+    for (let i = 0; i < 8; i += 1) {
+      const f = join(dir, 'package.json')
+      if (existsSync(f)) { const p = JSON.parse(readFileSync(f, 'utf8')); if (p.name === '@deepseek-ai/dsh') return p.version }
+      const up = dirname(dir); if (up === dir) break; dir = up
+    }
+  } catch { /* 找不到就是未知 */ }
+  return null
+}
+
+/** 去掉地址里的账号口令，取出 40 位提交号 */
+export function describeSpec(spec) {
+  const text = String(spec ?? '').replace(/\/\/[^/@\s]+@/, '//')
+  return { spec: text, commit: /#([0-9a-f]{40})\b/.exec(text)?.[1] ?? null }
+}
+
+/** profile 目录里装着的插件：package.json 的 dependencies，加上各自 node_modules 里的版本 */
+export function listPlugins(webDir) {
+  let deps = {}
+  try { deps = JSON.parse(readFileSync(join(webDir, 'package.json'), 'utf8')).dependencies ?? {} } catch { return [] }
+  return Object.entries(deps).map(([pkg, spec]) => {
+    let version = null
+    try { version = JSON.parse(readFileSync(join(webDir, 'node_modules', pkg, 'package.json'), 'utf8')).version ?? null } catch { /* 没装上 */ }
+    return { name: pkg, version, ...describeSpec(spec) }
+  }).sort((a, b) => a.name.localeCompare(b.name))
+}
+
+/** 包里的路径只能在这三处，不能有 .. 和绝对路径 */
+export function badEntry(path) {
+  const p = String(path)
+  if (p.startsWith('/') || p.split('/').includes('..')) return true
+  return !(p === 'manifest.json' || p === 'web' || p.startsWith('web/') || p === 'local-plugins' || p.startsWith('local-plugins/'))
+}
+
+/** 清单和当前环境对不对得上；返回不能装的原因，能装返回 null */
+export function manifestProblem(manifest, here) {
+  if (!manifest || manifest.format !== FORMAT) return '不是本功能生成的包，或格式版本不对（要 ' + FORMAT + '）'
+  if (!here.dshVersion || !manifest.dshVersion) return '读不到 dsh 版本，不能确认包和这里是否一致'
+  if (manifest.dshVersion !== here.dshVersion) return '包是在 dsh ' + manifest.dshVersion + ' 上生成的，这里是 ' + here.dshVersion + '，版本必须一致'
+  if (manifest.platform !== here.platform || manifest.arch !== here.arch) return '包是 ' + manifest.platform + '/' + manifest.arch + ' 的，这里是 ' + here.platform + '/' + here.arch
+  if (String(manifest.node).split('.')[0] !== String(here.node).split('.')[0]) return '包是在 Node ' + manifest.node + ' 上生成的，这里是 ' + here.node + '，大版本必须一致'
+  if (!Array.isArray(manifest.plugins) || !manifest.plugins.some((p) => p.name === SELF.name && p.version)) return '包里没有装 ' + SELF.name + '：换上以后这个页面就没了，没法再安装或退回'
+  return null
+}
+
+function run(cmd, args, { capture = 0 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ['ignore', capture ? 'pipe' : 'ignore', 'pipe'] })
+    const out = [], err = []; let size = 0, overflow = false
+    child.stdout?.on('data', (d) => { size += d.length; if (size > capture) { overflow = true; child.kill('SIGKILL') } else out.push(d) })
+    child.stderr.on('data', (d) => { if (err.length < 50) err.push(d) })
+    child.on('error', (e) => resolve({ code: -1, stdout: '', stderr: String(e?.message ?? e), overflow }))
+    child.on('close', (code) => resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString().slice(-2000), overflow }))
+  })
+}
+const sha256Of = async (file) => { const h = createHash('sha256'); await pipeline(createReadStream(file), h); return h.digest('hex') }
+const stamp = (d = new Date()) => d.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+
+export function apply(ctx, config = {}) {
+  const home = process.env.DSH_HOME || '/data/dsh'
+  const profile = config.profile || 'web'
+  const route = String(config.route || '/plugin-pack').replace(/\/+$/, '')
+  const workDir = config.dir || join(home, 'plugin-pack')
+  const logFile = join(config.logDir || join(home, 'logs'), 'plugin-pack.jsonl')
+  const installEnabled = config.install !== false
+  const restartOnInstall = config.restart !== false
+  const confirmDelayMs = Number(config.confirmDelayMs ?? 20_000)
+  const chunkBytes = Number(config.chunkBytes ?? 512 * 1024)                 // 不超过常见反向代理默认的请求体上限（1 MiB）
+  const maxChunkBytes = Math.max(chunkBytes, 8 * 1024 * 1024)
+  const maxPackBytes = Number(config.maxPackBytes ?? 2 * 1024 ** 3)
+  const proxyKey = Buffer.from(process.env[config.proxyKeyEnv || 'DSH_SERVE_PROXY_KEY'] ?? '')
+  const roots = rootsOf(home, profile), [web, local] = roots
+  const stateFile = stateFileOf(home, profile)
+  const here = { dshVersion: config.dshVersion || runningDshVersion(), node: process.version, platform: process.platform, arch: process.arch }
+  const instance = process.env.DSH_SERVE_INSTANCE || hostname()
+  const warn = (what, e) => console.error('plugin-pack: ' + what, e?.message ?? e)
+  let disposed = false, busy = null            // busy：正在做的大动作（打包 / 校验），同一时间只做一个
+
+  const audit = (event, who, detail = {}) => {
+    const line = JSON.stringify({ ts: new Date().toISOString(), instance, event, by: who ?? null, ...detail }) + '\n'
+    mkdir(dirname(logFile), { recursive: true }).then(() => appendFile(logFile, line, { mode: 0o640 })).catch((e) => warn('audit', e))
+  }
+  const header = (req, k) => { const v = req.headers?.[k]; return Array.isArray(v) ? v[0] : v }
+  /** 登录代理带过来的账号名；不是经登录代理进来的（比如启动 token）就是 null */
+  function accountOf(req) {
+    const key = header(req, 'x-dsh-serve-proxy-auth')
+    if (typeof key !== 'string' || proxyKey.length < 32) return null
+    const got = Buffer.from(key)
+    if (got.length !== proxyKey.length || !timingSafeEqual(got, proxyKey)) return null
+    const user = header(req, 'x-dsh-serve-user')
+    try { return user ? decodeURIComponent(user) : null } catch { return user ?? null }
+  }
+  const state = () => { try { return readState(stateFile) } catch (e) { warn('read state', e); return {} } }
+  const update = (fn) => { const s = state(); fn(s); writeState(stateFile, s); return s }
+  const hasPrev = () => existsSync(join(web.dir, DOT, 'prev'))
+
+  // ---------- 确认：本插件起来并等过 confirmDelayMs，上次换上的包才算装成 ----------
+  const confirmTimer = setTimeout(() => {
+    if (disposed) return
+    try {
+      const s = state()
+      if (!s.trial) return
+      update((st) => { st.last = { action: st.trial.action, ok: true, at: new Date().toISOString(), by: st.trial.by ?? null, pack: st.current?.name ?? null, message: '已装上并确认 dsh 正常启动' }; st.trial = null })
+      audit('confirmed', s.trial.by, { pack: s.current?.name ?? null })
+    } catch (e) { warn('confirm', e) }
+  }, confirmDelayMs)
+  confirmTimer.unref?.()
+
+  // ---------- 生成 ----------
+  let exported = null                          // { id, status: building|ready|failed, name, file, size, sha256, manifest, error, by, at }
+  const exportDir = join(workDir, 'export')
+  async function build(job) {
+    const tmp = join(exportDir, job.id + '.tmp'), part = join(exportDir, job.id + '.part')
+    try {
+      await mkdir(tmp, { recursive: true })
+      const plugins = listPlugins(web.dir)
+      const missing = plugins.filter((p) => !p.version).map((p) => p.name)
+      if (missing.length) throw new Error('这些插件在 package.json 里有、但没有装上：' + missing.join('、') + '。先在工作台把它们装好或卸掉')
+      const excluded = [...KEEP.web.map((n) => 'web/' + n), ...KEEP['local-plugins'].map((n) => 'local-plugins/' + n)]
+      const manifest = { format: FORMAT, createdAt: job.at, createdBy: job.by, instance, ...here, plugins, excluded }
+      await writeFile(join(tmp, 'manifest.json'), JSON.stringify(manifest, null, 1))
+      // 成员名固定是 web/ 和 local-plugins/；排除项按成员名从头匹配（GNU tar）
+      const args = ['-czf', part, '--anchored', ...excluded.map((e) => '--exclude=' + e), '-C', tmp, 'manifest.json', '-C', dirname(web.dir)]
+      if (profile !== 'web') args.push('--transform=s,^' + profile.replace(/[.,\\]/g, '\\$&') + ',web,')
+      args.push(profile)
+      if (existsSync(local.dir)) args.push('-C', dirname(local.dir), 'local-plugins')
+      const r = await run('tar', args)
+      if (r.code !== 0) throw new Error(r.code === 1 ? '打包时目录里的文件在变（是不是有人正在装插件？），请稍后重试。' + r.stderr.slice(-300) : 'tar 失败（' + r.code + '）：' + r.stderr.slice(-300))
+      const sha256 = await sha256Of(part), size = (await stat(part)).size
+      const fileName = 'dsh-plugin-pack-' + stamp(new Date(job.at)) + '-' + sha256.slice(0, 8) + '.tar.gz'
+      for (const f of readdirSync(exportDir)) if (f.endsWith('.tar.gz')) rmSync(join(exportDir, f), { force: true })   // 只留最新的一个
+      await rename(part, join(exportDir, fileName))
+      Object.assign(job, { status: 'ready', name: fileName, file: join(exportDir, fileName), size, sha256, manifest })
+      audit('export', job.by, { name: fileName, size, sha256, plugins: plugins.length })
+    } catch (e) {
+      Object.assign(job, { status: 'failed', error: String(e?.message ?? e) })
+      audit('export-failed', job.by, { error: job.error })
+      await rm(part, { force: true }).catch(() => {})
+    } finally { await rm(tmp, { recursive: true, force: true }).catch(() => {}) }
+  }
+
+  // ---------- 上传 ----------
+  const uploadDir = join(workDir, 'upload')
+  const uploads = new Map()                    // id -> { name, size, file, by, at }
+  function dropStaged() { for (const r of roots) { rmSync(join(r.dir, DOT, 'staged'), { recursive: true, force: true }); rmSync(join(r.dir, DOT, 'tmp'), { recursive: true, force: true }) } }
+  async function verifyAndStage(up) {
+    const size = (await stat(up.file)).size
+    if (size !== up.size) throw new Error('只收到 ' + size + ' 字节，应为 ' + up.size + '，请重新上传')
+    const sha256 = await sha256Of(up.file)
+    const want = /-([0-9a-f]{8})\.tar\.gz$/.exec(up.name)?.[1] ?? null
+    if (want && !sha256.startsWith(want)) throw new Error('校验值对不上：文件名里是 ' + want + '，实际是 ' + sha256.slice(0, 8) + '。文件在传的过程中坏了，请重新下载再传')
+    const listing = await run('tar', ['-tzf', up.file], { capture: 64 * 1024 * 1024 })
+    if (listing.code !== 0 || listing.overflow) throw new Error('不是完整的 tar.gz：' + (listing.overflow ? '文件清单太长' : listing.stderr.slice(-200)))
+    const names = listing.stdout.split('\n').filter(Boolean).map((n) => n.replace(/\/$/, ''))
+    const bad = names.find(badEntry)
+    if (bad !== undefined) throw new Error('包里有不该有的路径：' + bad.slice(0, 200))
+    if (!names.includes('manifest.json') || !names.includes('web/package.json')) throw new Error('包里缺 manifest.json 或 web/package.json，不是本功能生成的包')
+    const text = await run('tar', ['-xzOf', up.file, 'manifest.json'], { capture: 4 * 1024 * 1024 })
+    let manifest
+    try { manifest = JSON.parse(text.stdout) } catch { throw new Error('包里的 manifest.json 读不出来') }
+    const problem = manifestProblem(manifest, here)
+    if (problem) throw new Error(problem)
+    dropStaged()
+    for (const r of roots) {
+      const member = r.key === 'web' ? 'web' : 'local-plugins'
+      if (!names.includes(member) && !names.some((n) => n.startsWith(member + '/'))) continue
+      if (!existsSync(r.dir)) { if (r.key === 'web') throw new Error('profile 目录不存在：' + r.dir); continue }
+      const tmp = join(r.dir, DOT, 'tmp')
+      await mkdir(tmp, { recursive: true })
+      // 解在同一个挂载点里，之后换目录只是改名；站点配置同名的文件不解出来
+      const x = await run('tar', ['-xzf', up.file, '-C', tmp, '--no-same-owner', '--anchored', ...KEEP[r.key].map((n) => '--exclude=' + member + '/' + n), member])
+      if (x.code !== 0) { dropStaged(); throw new Error('解包失败（' + x.code + '）：' + x.stderr.slice(-300)) }
+      await rename(join(tmp, member), join(r.dir, DOT, 'staged'))
+      await rm(tmp, { recursive: true, force: true })
+    }
+    const staged = listPlugins(join(web.dir, DOT, 'staged'))
+    const lost = staged.filter((p) => !p.version).map((p) => p.name)
+    if (lost.length) { dropStaged(); throw new Error('包里这些插件不完整：' + lost.join('、')) }
+    return { name: up.name, size, sha256, shaChecked: !!want, manifest, by: up.by, at: new Date().toISOString() }
+  }
+
+  // ---------- 重启 ----------
+  function restartSoon(why, who) {
+    audit('restart', who, { why })
+    if (!restartOnInstall) return false
+    setTimeout(() => { try { process.kill(process.pid, 'SIGTERM') } catch (e) { warn('restart', e) } }, Number(config.restartDelayMs ?? 800)).unref?.()
+    return true
+  }
+
+  // ---------- 接口 ----------
+  const send = (res, status, body, type = 'application/json; charset=utf-8') => { const buf = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)); res.writeHead(status, { 'content-type': type, 'content-length': buf.length, 'cache-control': 'no-store' }); res.end(buf) }
+  const fail = (res, status, message, extra = {}) => send(res, status, { error: message, ...extra })
+  async function readJson(req, limit = 64 * 1024) {
+    const chunks = []; let size = 0
+    for await (const c of req) { size += c.length; if (size > limit) throw Object.assign(new Error('请求体太大'), { status: 413 }); chunks.push(c) }
+    if (!size) return {}
+    try { return JSON.parse(Buffer.concat(chunks).toString()) } catch { throw Object.assign(new Error('请求体不是 JSON'), { status: 400 }) }
+  }
+  function status() {
+    const s = state()
+    return {
+      instance, ...here, self: { name: SELF.name, version: SELF.version }, installEnabled, chunkBytes, maxPackBytes, busy,
+      plugins: listPlugins(web.dir),
+      export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at },
+      current: s.current ?? null, previous: hasPrev() ? (s.previous ?? { name: null }) : null,
+      staged: s.staged ?? null, pending: s.pending ?? null, trial: s.trial ?? null, last: s.last ?? null,
+    }
+  }
+  async function handler(req, res) {
+    try {
+      const url = new URL(req.url ?? '/', 'http://x'), path = url.pathname.slice(route.length).replace(/\/+$/, '') || '/', q = url.searchParams
+      const who = accountOf(req)
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        if (path === '/') return send(res, 200, await readFile(PAGE, 'utf8'), 'text/html; charset=utf-8')
+        if (path === '/api/status') return send(res, 200, status())
+        if (path === '/api/export/download') {
+          if (!exported || exported.status !== 'ready' || q.get('id') !== exported.id || !existsSync(exported.file)) return fail(res, 404, '没有这个包，请重新生成')
+          res.writeHead(200, { 'content-type': 'application/gzip', 'content-length': exported.size, 'content-disposition': 'attachment; filename="' + exported.name + '"', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+          if (req.method === 'HEAD') return res.end()
+          audit('download', who, { name: exported.name })
+          return await pipeline(createReadStream(exported.file), res).catch(() => {})
+        }
+        return fail(res, 404, 'not found')
+      }
+      if (req.method !== 'POST') return fail(res, 405, 'method not allowed')
+      if (header(req, HEADER) !== '1') return fail(res, 403, '写操作要带请求头 ' + HEADER + ': 1')
+
+      if (path === '/api/export') {
+        if (busy) return fail(res, 409, '正在' + busy + '，等它做完')
+        const job = exported = { id: stamp() + '-' + randomBytes(3).toString('hex'), status: 'building', by: who, at: new Date().toISOString() }
+        busy = '生成离线包'
+        build(job).finally(() => { busy = null })
+        return send(res, 202, status())
+      }
+      if (!installEnabled) return fail(res, 403, '这个环境没有开安装（配置项 install: false），只能生成离线包')
+
+      if (path === '/api/upload/start') {
+        const body = await readJson(req), size = Number(body.size)
+        if (!PACK_NAME.test(String(body.name ?? ''))) return fail(res, 400, '文件名要以 .tar.gz 结尾，只能有字母、数字、点、横线、下划线')
+        if (!Number.isSafeInteger(size) || size <= 0 || size > maxPackBytes) return fail(res, 400, '文件大小不对或超过上限 ' + maxPackBytes + ' 字节')
+        await mkdir(uploadDir, { recursive: true })
+        for (const [id, u] of uploads) if (Date.now() - u.t > 3600_000) { uploads.delete(id); await rm(u.file, { force: true }) }
+        for (const f of readdirSync(uploadDir)) if (![...uploads.values()].some((u) => u.file === join(uploadDir, f))) rmSync(join(uploadDir, f), { force: true })   // 上次进程留下的
+        const id = randomBytes(12).toString('hex'), file = join(uploadDir, id + '.part')
+        createWriteStream(file, { flags: 'w', mode: 0o640 }).end()
+        uploads.set(id, { name: body.name, size, file, by: who, t: Date.now() })
+        return send(res, 200, { id, chunkBytes })
+      }
+      if (path === '/api/upload/chunk') {
+        const up = uploads.get(q.get('id') ?? '')
+        if (!up) return fail(res, 404, '没有这次上传（可能 dsh 重启过），请重新上传')
+        const have = statSync(up.file).size
+        if (Number(q.get('offset')) !== have) return fail(res, 409, '位置对不上', { size: have })
+        const len = Number(header(req, 'content-length'))
+        if (!(len > 0) || len > maxChunkBytes || have + len > up.size) return fail(res, 400, '这一片的大小不对')
+        let got = 0
+        const out = createWriteStream(up.file, { flags: 'a' })
+        try {
+          await pipeline(req, async function* (source) { for await (const c of source) { got += c.length; if (got > len) throw new Error('这一片比声明的长'); yield c } }, out)
+        } catch (e) { return fail(res, 400, '这一片没收全：' + (e?.message ?? e), { size: statSync(up.file).size }) }
+        up.t = Date.now()
+        return send(res, 200, { size: have + got })
+      }
+      if (path === '/api/upload/finish') {
+        const id = q.get('id') ?? '', up = uploads.get(id)
+        if (!up) return fail(res, 404, '没有这次上传（可能 dsh 重启过），请重新上传')
+        if (busy) return fail(res, 409, '正在' + busy + '，等它做完')
+        if (state().pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
+        busy = '校验上传的包'
+        try {
+          const staged = await verifyAndStage(up)
+          update((s) => { s.staged = staged })
+          audit('upload', who, { name: staged.name, size: staged.size, sha256: staged.sha256, from: staged.manifest.instance, plugins: staged.manifest.plugins.length })
+          busy = null
+          return send(res, 200, status())
+        } catch (e) {
+          audit('upload-rejected', who, { name: up.name, error: String(e?.message ?? e) })
+          return fail(res, 422, String(e?.message ?? e))
+        } finally { busy = null; uploads.delete(id); await rm(up.file, { force: true }).catch(() => {}) }
+      }
+      if (path === '/api/staged/discard') {
+        if (busy || state().pending) return fail(res, 409, '现在不能放弃：有操作在进行')
+        dropStaged(); update((s) => { s.staged = null }); audit('discard', who)
+        return send(res, 200, status())
+      }
+      if (path === '/api/install' || path === '/api/rollback') {
+        const action = path.slice(5)
+        if (busy) return fail(res, 409, '正在' + busy + '，等它做完')
+        const s = state()
+        if (s.pending) return fail(res, 409, '已经有等着生效的操作，等 dsh 重启完')
+        if (action === 'install' && (!s.staged || !existsSync(join(web.dir, DOT, 'staged')))) return fail(res, 409, '还没有上传并通过校验的包')
+        if (action === 'rollback' && !hasPrev()) return fail(res, 409, '没有上一份可退')
+        update((st) => { st.pending = { action, by: who, at: new Date().toISOString() } })
+        audit(action, who, { pack: action === 'install' ? s.staged.name : (s.previous?.name ?? null) })
+        const restarting = restartSoon(action, who)
+        return send(res, 202, { ...status(), restarting })
+      }
+      return fail(res, 404, 'not found')
+    } catch (e) {
+      warn('http', e)
+      if (!res.headersSent) fail(res, e?.status ?? 500, String(e?.message ?? e))
+    }
+  }
+  ctx.inject(['webServer'], (wctx) => {
+    // auth 不写：默认 required，登录了才能用
+    wctx.effect(() => wctx.webServer.register({ kind: 'prefix', path: route, handler }), 'plugin-pack: routes')
+  })
+  ctx.effect(() => () => { disposed = true; clearTimeout(confirmTimer) }, 'plugin-pack: timers')
+}

@@ -1,0 +1,8 @@
+# @dsh-serve/dsh-plugin-plugin-pack 的组合包补丁：装进 web profile 后叠加。说明见本目录 README.md
+- insert:
+    - id: dsh-serve-plugin-pack
+      name: '@dsh-serve/dsh-plugin-plugin-pack'
+      config:
+        route: /plugin-pack
+        install: true
+        confirmDelayMs: 20000
