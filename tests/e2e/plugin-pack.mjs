@@ -74,7 +74,7 @@ try {
   const page = await api(src, '/')
   check('登录后打开页面', page.status === 200 && page.buf.toString().includes('插件离线包'))
   const st0 = (await api(src, '/api/status')).json
-  check('状态里有 dsh 版本和现在装着的插件（带版本）', !!st0?.dshVersion && names(st0.plugins).includes(EXTRA) && names(st0.plugins).includes(SELF) && st0.plugins.every((p) => p.version), JSON.stringify(st0?.plugins))
+  check('状态里有 dsh 版本和现在装着的插件（带版本）', !!st0?.dshVersion && st0.admin === true && st0.adminsConfigured === false && names(st0.plugins).includes(EXTRA) && names(st0.plugins).includes(SELF) && st0.plugins.every((p) => p.version), JSON.stringify(st0?.plugins))
   check('写操作不带请求头 x-dsh-serve-plugin-pack：403，什么都没做', (await post(src, '/api/export', undefined, login)).status === 403 && (await api(src, '/api/status')).json.export === null)
   check('别的方法 405，别的路径 404', (await api(src, '/api/status', { method: 'DELETE' })).status === 405 && (await api(src, '/api/nope')).status === 404)
 
@@ -249,6 +249,42 @@ try {
   check('状态里标明没有开安装；上传、安装、退回都是 403', s5.installEnabled === false && (await post(src, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 10 }))).status === 403 && (await post(src, '/api/install')).status === 403 && (await post(src, '/api/rollback')).status === 403)
   check('生成照常', (await post(src, '/api/export')).status === 202)
   await until(async () => (await api(src, '/api/status')).json.export.status !== 'building', 120000, '打包')
+
+  section('11 两级权限：配了管理员名单以后，名单外的账号只能打包业务插件')
+  // 题目里的插件都在 @dsh-serve/ 下，所以把「只有管理员能打包」的前缀换成服务化插件和 EXTRA，留 USER_A 当业务插件；默认前缀由单元测试管
+  await src.stop()
+  srcCfg = cfg(", admins: ['管理员'], adminOnly: ['@dsh-serve/dsh-plugin-', '" + EXTRA + "']"); src.writePatch()
+  await src.start()
+  const as = (user) => { const h = { 'x-dsh-serve-proxy-auth': KEY, ...(user ? { 'x-dsh-serve-user': encodeURIComponent(user) } : {}) }; return { r: h, w: { ...h, 'x-dsh-serve-plugin-pack': '1' } } }
+  const boss = as('管理员'), dev = as('研发甲'), anon = as(null)
+  const stOf = async (u) => (await api(src, '/api/status', { headers: u.r })).json
+  const waitExport = (u) => until(async () => { const s = await stOf(u); return !s.busy && s }, 120000, '打包')
+  const a0 = await stOf(boss), d0 = await stOf(dev), n0 = await stOf(anon)
+  check('管理员：标明是管理员，看到全部插件', a0.admin === true && a0.adminsConfigured === true && a0.account === '管理员' && names(a0.plugins).includes(SELF) && names(a0.plugins).includes(EXTRA) && names(a0.plugins).includes(USER_A), JSON.stringify(names(a0.plugins)))
+  check('名单外的账号：标明不是管理员，只看到业务插件', d0.admin === false && d0.account === '研发甲' && JSON.stringify(names(d0.plugins)) === JSON.stringify([USER_A]), JSON.stringify(names(d0.plugins)))
+  check('认不出账号的（没带账号头）：当成名单外', n0.admin === false && JSON.stringify(names(n0.plugins)) === JSON.stringify([USER_A]), JSON.stringify(n0.plugins && names(n0.plugins)))
+  const d1 = await post(src, '/api/export', undefined, dev.w), d2 = await post(src, '/api/export', JSON.stringify({ plugins: [USER_A, SELF] }), dev.w)
+  check('名单外：生成全部插件的包 403；勾选里带了服务化插件 403，说出是哪个；都没开始打包', d1.status === 403 && /管理员/.test(d1.json.error) && d2.status === 403 && d2.json.error.includes(SELF) && !d2.json.error.includes(USER_A) && (await stOf(boss)).busy === null, d1.status + ' ' + d2.status + ' ' + d2.json?.error)
+  const d3 = [await post(src, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 10 }), dev.w), await post(src, '/api/upload/finish?id=x', undefined, dev.w), await post(src, '/api/staged/discard', undefined, dev.w), await post(src, '/api/install', undefined, dev.w), await post(src, '/api/rollback', undefined, dev.w)]
+  check('名单外：上传、放弃、安装、退回都是 403，没有等着生效的操作', d3.every((r) => r.status === 403 && /管理员/.test(r.json.error)) && (await stOf(boss)).pending === null, d3.map((r) => r.status).join(' '))
+  const d4 = await post(src, '/api/export', JSON.stringify({ plugins: [USER_A] }), dev.w)
+  const d5 = d4.status === 202 ? await waitExport(dev) : {}
+  const d6 = d5.export ? await api(src, '/api/export/download?id=' + d5.export.id, { headers: dev.r }) : {}
+  check('名单外：只勾业务插件能生成、能下载', d4.status === 202 && d5.export?.status === 'ready' && d6.status === 200 && d6.buf.length === d5.export.size, d4.status + ' ' + JSON.stringify(d5.export) + ' ' + d6.status)
+  const a1 = await post(src, '/api/export', undefined, boss.w)
+  const a2 = a1.status === 202 ? await waitExport(boss) : {}
+  const d7 = await stOf(dev)
+  const d8 = a2.export ? await api(src, '/api/export/download?id=' + a2.export.id, { headers: dev.r }) : {}
+  const a3 = a2.export ? await api(src, '/api/export/download?id=' + a2.export.id, { headers: boss.r }) : {}
+  check('管理员生成的全部插件的包：名单外的账号在状态里看不到，拿着编号也下不了（403）；管理员能下', a2.export?.status === 'ready' && a2.export.plugins === null && d7.export === null && d8.status === 403 && a3.status === 200, JSON.stringify(a2.export) + ' ' + JSON.stringify(d7.export) + ' ' + d8.status + ' ' + a3.status)
+  const a4 = await post(src, '/api/export', JSON.stringify({ plugins: [SELF] }), boss.w)
+  const a5 = a4.status === 202 ? await waitExport(boss) : {}
+  const d9 = a5.export ? await api(src, '/api/export/download?id=' + a5.export.id, { headers: dev.r }) : {}
+  check('管理员按插件打的服务化插件的包：名单外同样看不到、下不了', a5.export?.status === 'ready' && (await stOf(dev)).export === null && d9.status === 403, JSON.stringify(a5.export) + ' ' + d9.status)
+  const a6 = await post(src, '/api/upload/start', JSON.stringify({ name: 'a.tar.gz', size: 10 }), boss.w)
+  check('管理员：上传照常', a6.status === 200 && !!a6.json.id, a6.status + ' ' + JSON.stringify(a6.json))
+  const log = readFileSync(join(src.dshHome, 'logs/plugin-pack.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+  check('被拒的操作记进操作记录，带账号', log.some((l) => l.event === 'denied' && l.by === '研发甲' && /安装/.test(l.what)) && log.some((l) => l.event === 'denied' && l.by === '研发甲' && /全部插件/.test(l.what)), JSON.stringify(log.filter((l) => l.event === 'denied').slice(0, 3)))
 
   failed = await src.finish()
 } catch (error) { failed = await src.finish(error) }

@@ -92,3 +92,9 @@ export function patchRefs(text) {
   }
   return [...out]
 }
+
+/** 只有管理员能看到、能打包的插件：包名以这些前缀开头的（默认是本仓库的服务化插件） */
+export const DEFAULT_ADMIN_ONLY = ['@dsh-serve/']
+export const adminOnlyName = (name, prefixes = DEFAULT_ADMIN_ONLY) => prefixes.some((p) => String(name).startsWith(p))
+/** 这个账号是不是管理员。没配名单时不分级，所有人都是；配了以后只认名单里的账号，认不出账号的（不是经登录代理进来的）不算 */
+export const isAdminAccount = (account, admins) => !admins?.length || (account != null && admins.includes(account))

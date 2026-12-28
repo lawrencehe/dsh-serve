@@ -10,6 +10,8 @@
  *   - 安装 / 退回：只记一个「等着生效」的标记，然后让 dsh 退出；容器重新拉起时由 lib/apply.mjs 在 dsh 启动前把目录换好。
  *   - 确认：换上以后本插件起来并等过 confirmDelayMs，才算装成；没等到就又重启的，apply.mjs 自动换回上一份。
  * 页面和接口挂在 route（默认 /plugin-pack）下，按 dsh 的默认规则要登录。写操作另要带请求头 x-dsh-serve-plugin-pack: 1（别的网站的页面带不上）。
+ * 两级权限（配置项 admins，防误操作用，不是安全边界）：配了管理员名单以后，名单外的账号看不到、也打包不了 adminOnly 前缀的插件
+ * （默认 @dsh-serve/），不能生成全部插件的包，不能上传、安装、退回。没配名单时不分级。
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
@@ -19,7 +21,7 @@ import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { DOT, KEEP, readState, rootsOf, stateFileOf, writeState } from './apply.mjs'
-import { closureOf, insertBundle, patchRefs } from './partial.mjs'
+import { adminOnlyName, closureOf, DEFAULT_ADMIN_ONLY, insertBundle, isAdminAccount, patchRefs } from './partial.mjs'
 
 export const name = 'dsh-serve-plugin-pack'
 const PAGE = new URL('./page.html', import.meta.url)
@@ -107,6 +109,9 @@ export function apply(ctx, config = {}) {
   const chunkBytes = Number(config.chunkBytes ?? 512 * 1024)                 // 不超过常见反向代理默认的请求体上限（1 MiB）
   const maxChunkBytes = Math.max(chunkBytes, 8 * 1024 * 1024)
   const maxPackBytes = Number(config.maxPackBytes ?? 2 * 1024 ** 3)
+  const list = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]).map(String).filter(Boolean)
+  const admins = list(config.admins)                                          // 空：不分级，所有人都是管理员
+  const adminOnly = config.adminOnly == null ? DEFAULT_ADMIN_ONLY : list(config.adminOnly)
   const proxyKey = Buffer.from(process.env[config.proxyKeyEnv || 'DSH_SERVE_PROXY_KEY'] ?? '')
   const roots = rootsOf(home, profile), [web, local] = roots
   const stateFile = stateFileOf(home, profile)
@@ -314,24 +319,32 @@ export function apply(ctx, config = {}) {
     if (!size) return {}
     try { return JSON.parse(Buffer.concat(chunks).toString()) } catch { throw Object.assign(new Error('请求体不是 JSON'), { status: 400 }) }
   }
-  function status() {
-    const s = state()
-    return {
+  /** 这个包名单外的账号能不能看、能不能下：只有按插件生成、且不含管理员才能打包的插件的 */
+  const openExport = (job) => !!job?.plugins && !job.plugins.some((n) => adminOnlyName(n, adminOnly))
+  function status(who) {
+    const s = state(), admin = isAdminAccount(who, admins)
+    const full = {
       instance, ...here, self: { name: SELF.name, version: SELF.version }, installEnabled, chunkBytes, maxPackBytes, busy,
+      account: who, admin, adminsConfigured: admins.length > 0,
       plugins: listPlugins(web.dir),
       export: exported && { id: exported.id, status: exported.status, name: exported.name ?? null, size: exported.size ?? null, sha256: exported.sha256 ?? null, error: exported.error ?? null, by: exported.by, at: exported.at, plugins: exported.plugins ?? null },
       current: s.current ?? null, previous: hasPrev() ? (s.previous ?? { name: null }) : null,
       staged: s.staged ?? null, pending: s.pending ?? null, trial: s.trial ?? null, last: s.last ?? null,
     }
+    if (admin) return full
+    // 名单外的账号：不列管理员才能打包的插件；别人生成的含这些插件的包、已上传的包、上一份都不给看（这些操作它也做不了）
+    return { ...full, plugins: full.plugins.filter((p) => !adminOnlyName(p.name, adminOnly)), export: openExport(exported) ? full.export : null, staged: null, previous: null }
   }
   async function handler(req, res) {
     try {
       const url = new URL(req.url ?? '/', 'http://x'), path = url.pathname.slice(route.length).replace(/\/+$/, '') || '/', q = url.searchParams
-      const who = accountOf(req)
+      const who = accountOf(req), admin = isAdminAccount(who, admins)
+      const deny = (what) => { audit('denied', who, { what }); return fail(res, 403, '只有管理员能' + what + '（当前账号：' + (who ?? '认不出') + '）') }
       if (req.method === 'GET' || req.method === 'HEAD') {
         if (path === '/') return send(res, 200, await readFile(PAGE, 'utf8'), 'text/html; charset=utf-8')
-        if (path === '/api/status') return send(res, 200, status())
+        if (path === '/api/status') return send(res, 200, status(who))
         if (path === '/api/export/download') {
+          if (!admin && exported && q.get('id') === exported.id && !openExport(exported)) return deny('下载这个包')
           if (!exported || exported.status !== 'ready' || q.get('id') !== exported.id || !existsSync(exported.file)) return fail(res, 404, '没有这个包，请重新生成')
           res.writeHead(200, { 'content-type': 'application/gzip', 'content-length': exported.size, 'content-disposition': 'attachment; filename="' + exported.name + '"', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
           if (req.method === 'HEAD') return res.end()
@@ -352,11 +365,13 @@ export function apply(ctx, config = {}) {
           const unknown = picked.filter((n) => !installed.has(n))
           if (unknown.length) return fail(res, 400, '这里没有装：' + unknown.join('、'))
         }
+        if (!admin && !openExport({ plugins: picked })) return deny(picked ? '打包 ' + picked.filter((n) => adminOnlyName(n, adminOnly)).join('、') : '生成全部插件的包')
         const job = exported = { id: stamp() + '-' + randomBytes(3).toString('hex'), status: 'building', by: who, at: new Date().toISOString(), plugins: picked }
         busy = '生成离线包'
         build(job).finally(() => { busy = null })
-        return send(res, 202, status())
+        return send(res, 202, status(who))
       }
+      if (!admin) return deny(({ '/api/upload/start': '上传', '/api/upload/chunk': '上传', '/api/upload/finish': '上传', '/api/staged/discard': '放弃已上传的包', '/api/install': '安装', '/api/rollback': '退回' })[path] ?? '做这个操作')
       if (!installEnabled) return fail(res, 403, '这个环境没有开安装（配置项 install: false），只能生成离线包')
 
       if (path === '/api/upload/start') {
@@ -397,7 +412,7 @@ export function apply(ctx, config = {}) {
           update((s) => { s.staged = staged })
           audit('upload', who, { name: staged.name, size: staged.size, sha256: staged.sha256, from: staged.manifest.instance, plugins: staged.manifest.plugins.length })
           busy = null
-          return send(res, 200, status())
+          return send(res, 200, status(who))
         } catch (e) {
           audit('upload-rejected', who, { name: up.name, error: String(e?.message ?? e) })
           if (!existsSync(join(web.dir, DOT, 'staged')) && state().staged) update((s) => { s.staged = null })   // 合并到一半才发现不行的，先前暂存的也已经清掉了
@@ -407,7 +422,7 @@ export function apply(ctx, config = {}) {
       if (path === '/api/staged/discard') {
         if (busy || state().pending) return fail(res, 409, '现在不能放弃：有操作在进行')
         dropStaged(); update((s) => { s.staged = null }); audit('discard', who)
-        return send(res, 200, status())
+        return send(res, 200, status(who))
       }
       if (path === '/api/install' || path === '/api/rollback') {
         const action = path.slice(5)
@@ -421,7 +436,7 @@ export function apply(ctx, config = {}) {
         update((st) => { st.pending = { action, by: who, at: new Date().toISOString() } })
         audit(action, who, { pack: action === 'install' ? s.staged.name : (s.previous?.name ?? null) })
         const restarting = restartSoon(action, who)
-        return send(res, 202, { ...status(), restarting })
+        return send(res, 202, { ...status(who), restarting })
       }
       return fail(res, 404, 'not found')
     } catch (e) {
