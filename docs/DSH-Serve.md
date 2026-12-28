@@ -23,6 +23,10 @@ dsh（DeepSeek Harness）是一个开源的 agent 运行时：agent loop、工�
 
 ## 二、整体结构
 
+![DSH Serve 架构图](images/architecture.svg)
+
+同一张图的文字版：
+
 ```
 客户端 ──> 业务网关（认定用户身份，注入 user，每个请求带 X-User-Id）
               │  Authorization: Bearer <key>，报文沿用 Dify Service API
