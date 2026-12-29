@@ -16,6 +16,7 @@ docker build -f deploy/usage/Dockerfile -t "$DSH_SERVE_USAGE_IMAGE" . && docker 
 deploy/render.sh && kubectl apply -f deploy/out/usage/k8s.yaml
 kubectl -n <命名空间> logs deploy/<统计服务名>
 # 5. 环境文件填 DSH_SERVE_WEB_AUTH_USAGE_UPSTREAM=<统计服务名>.<命名空间>.svc.cluster.local:80，更新登录代理（web-auth/README.md）
+# 6. 登记到工作台的「平台页面」：部署方的 cordis.patch.yml 里给 dsh-serve-portal 的 links 加 /usage/（plugins/portal/README.md），重启 dsh
 ```
 
 - 改了排除名单或业务归类：只影响最近几天，更早的要手动重算：`kubectl -n <命名空间> exec deploy/<统计服务名> -- node lib/recalc.js <起> <止>`。

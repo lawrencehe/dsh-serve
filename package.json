@@ -18,7 +18,8 @@
       "proxy-auth",
       "ops-log",
       "metrics",
-      "plugin-pack"
+      "plugin-pack",
+      "portal"
     ]
   },
   "scripts": {

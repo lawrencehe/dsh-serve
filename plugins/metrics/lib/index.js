@@ -273,6 +273,10 @@ export function apply(ctx, config = {}) {
     // auth 不写：默认 required，要登录了才看得到
     wctx.effect(() => wctx.webServer.register({ kind: 'prefix', path: route, handler }), 'metrics: routes')
   })
+  // 工作台「平台页面」入口（portal 插件）；没装它时这一段不执行
+  ctx.inject(['dshServePages'], (pctx) => {
+    pctx.effect(() => pctx.dshServePages.register({ path: route + '/', title: '运行监控', group: 'monitor', order: 10, description: '模型调用、token 用量、耗时、报错，可按会话查' }), 'metrics: portal entry')
+  })
 
   // ---------- 保留期清理（retentionDays = 0 不清） ----------
   const prune = safe(async () => {
