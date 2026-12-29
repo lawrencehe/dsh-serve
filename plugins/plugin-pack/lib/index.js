@@ -531,5 +531,9 @@ export function apply(ctx, config = {}) {
     // auth 不写：默认 required，登录了才能用
     wctx.effect(() => wctx.webServer.register({ kind: 'prefix', path: route, handler }), 'plugin-pack: routes')
   })
+  // 工作台「平台页面」入口（portal 插件）；没装它时这一段不执行
+  ctx.inject(['dshServePages'], (pctx) => {
+    pctx.effect(() => pctx.dshServePages.register({ path: route + '/', title: '插件离线包', group: 'release', order: 10, description: '把装好的插件打成包，在不能联网的环境上传、安装、退回' }), 'plugin-pack: portal entry')
+  })
   ctx.effect(() => () => { disposed = true; clearTimeout(confirmTimer); clearTimeout(reportTimer) }, 'plugin-pack: timers')
 }

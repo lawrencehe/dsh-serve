@@ -1,0 +1,6 @@
+# @dsh-serve/dsh-plugin-portal 的组合包补丁：装进 web profile 后叠加。说明见本目录 README.md
+- insert:
+    - id: dsh-serve-portal
+      name: '@dsh-serve/dsh-plugin-portal'
+      config:
+        links: []
