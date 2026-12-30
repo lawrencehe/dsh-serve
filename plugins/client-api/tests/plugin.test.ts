@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { answerEvents, apply, COMPONENT_EVENT, Config, type TurnUserService } from '../src/index.ts'
+import { answerEvents, apply, COMPONENT_EVENT, Config, type ConfigInput, type TurnUserService } from '../src/index.ts'
 import { harnessHooks } from './harness-hooks.ts'
 
 const KEY = 'test-key-123'
@@ -82,7 +82,7 @@ interface Harness {
   close(): Promise<void>
 }
 
-async function startHarness(options: { presets?: boolean; script?: FakeAgent['script']; disposeMs?: number; config?: Partial<Config>; workspaces?: 'none' | 'broken'; archived?: string[]; attachments?: unknown; persistence?: unknown; resumeError?: () => Error | undefined } = {}): Promise<Harness> {
+async function startHarness(options: { presets?: boolean; script?: FakeAgent['script']; disposeMs?: number; config?: ConfigInput; workspaces?: 'none' | 'broken'; archived?: string[]; attachments?: unknown; persistence?: unknown; resumeError?: () => Error | undefined } = {}): Promise<Harness> {
   await harnessHooks.beforeStart?.()
   const dir = await mkdtemp(join(tmpdir(), 'client-api-plugin-'))
   const bus = new Bus()
@@ -140,7 +140,7 @@ async function startHarness(options: { presets?: boolean; script?: FakeAgent['sc
     effect: (fn: () => unknown) => { fn(); return () => {} },
     logger: { info: () => {}, warn: (...a: unknown[]) => { if (process.env.DEBUG_CLIENT_API) console.error(...a) } },
   } as unknown as Context
-  apply(ctx, Config({ dataDir: dir, cwd: join(dir, 'ws'), pingIntervalMs: 60000, agentPreset: 'entry-preset', ...options.config } as Config))
+  apply(ctx, Config({ dataDir: dir, cwd: join(dir, 'ws'), pingIntervalMs: 60000, agentPreset: 'entry-preset', ...options.config }))
   const server: Server = createServer((req, res) => { void handler(req, res) })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   const { port } = server.address() as AddressInfo
@@ -972,7 +972,7 @@ test('本轮用户：真实 cordis 里，别的插件用 ctx.get 就能取到；
     let business!: Context
     await root.plugin({ name: 'business', apply(ctx: Context) { business = ctx } } as any)
     assert.equal(business.get('dshServeTurnUser'), undefined, '没装 client-api 时是 undefined，不抛错')
-    const fiber = root.plugin({ name: 'client-api', inject: ['webServer', 'agents', 'agentDefaultModel'], apply } as any, Config({ dataDir: dir } as Config)) as any
+    const fiber = root.plugin({ name: 'client-api', inject: ['webServer', 'agents', 'agentDefaultModel'], apply } as any, Config({ dataDir: dir })) as any
     await fiber
     assert.equal(typeof business.get('dshServeTurnUser')?.getUser, 'function')
     assert.equal(business.get('dshServeTurnUser')!.getUser('x'), undefined)

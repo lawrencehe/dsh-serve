@@ -60,7 +60,7 @@ export function checkInputs(raw, config) {
 export function installDebugParams(ctx, host) {
     const { config } = host;
     const entries = new Map();
-    const hidden = config.fields.filter(f => !host.contextKeys.includes(f.key)).map(f => f.key);
+    const hidden = config.fields.filter(f => !host.contextKeys().includes(f.key)).map(f => f.key);
     if (hidden.length)
         ctx.logger.warn('client-api: 调试参数 %s 不在 contextKeys 里，只有插件读得到，模型看不到', hidden.join(','));
     const fileOf = (id) => join(host.dir, id + '.json');
@@ -131,7 +131,7 @@ export function installDebugParams(ctx, host) {
         if (!first)
             return decision;
         nameSession(id, first.content.map(part => (part.type === 'text' ? part.text : '')).join(' '));
-        const block = contextBlock(entry.inputs, host.contextKeys);
+        const block = contextBlock(entry.inputs, host.contextKeys());
         if (!block)
             return decision;
         let done = false;
@@ -179,7 +179,7 @@ export function installDebugParams(ctx, host) {
             const id = new URL(req.url ?? '/', 'http://placeholder').searchParams.get('sessionId');
             if (id === null) {
                 return send(res, 200, {
-                    enabled: true, users: config.users, anyUser: config.anyUser, fields: config.fields, allowCustom: config.allowCustom, contextKeys: host.contextKeys,
+                    enabled: true, users: config.users, anyUser: config.anyUser, fields: config.fields, allowCustom: config.allowCustom, contextKeys: host.contextKeys(),
                 });
             }
             if (!validId(id))
