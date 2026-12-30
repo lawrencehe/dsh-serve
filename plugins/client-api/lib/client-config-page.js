@@ -18,6 +18,7 @@ button.main{background:var(--blue);border-color:var(--blue);color:#fff}button:di
 .banner{padding:8px 12px;border-radius:6px}.bad{background:#fdecea;color:var(--red);border:1px solid #f5c6c2}.ok{background:#e6f4ea;color:var(--green);border:1px solid #b7dfc0}.wait{background:#fff3e0;color:var(--orange);border:1px solid #f3d3a6}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 table{border-collapse:collapse;width:100%}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;word-break:break-word}th{color:var(--dim);font-weight:600}
+#history td:not(:last-child),#history th{white-space:nowrap}
 </style></head><body>
 <header><a href="/">← 返回工作台</a><h1>客户端接入配置</h1><span class="dim" id="who"></span></header>
 <main>
@@ -33,6 +34,12 @@ const $ = (id) => document.getElementById(id)
 const el = (tag, props, ...children) => { const n = Object.assign(document.createElement(tag), props); n.append(...children); return n }
 const api = location.pathname.replace(/[/]+$/, '') + '/api/config'
 const show = (v) => (Array.isArray(v) ? v.join('、') : v) || '（空）'
+// 一组名字只列增减，整串列出来看不出改了哪个
+const change = (c) => {
+  if (!Array.isArray(c.from) || !Array.isArray(c.to)) return show(c.from) + ' → ' + show(c.to)
+  const added = c.to.filter((v) => !c.from.includes(v)), removed = c.from.filter((v) => !c.to.includes(v))
+  return [added.length ? '增加 ' + show(added) : '', removed.length ? '去掉 ' + show(removed) : ''].filter(Boolean).join('；') || '调整了顺序'
+}
 let state = null
 const inputs = new Map()
 const read = (f) => { const n = inputs.get(f.key); return f.kind === 'preset' ? n.value : n.value.split(/[\\n,，]/).map((s) => s.trim()).filter(Boolean) }
@@ -59,7 +66,7 @@ function render() {
   const title = (k) => state.fields.find((f) => f.key === k)?.title ?? k
   $('history').replaceChildren(...(state.history.length
     ? [el('tr', {}, el('th', {}, '时间'), el('th', {}, '账号'), el('th', {}, '改了什么')), ...state.history.map((h) => el('tr', {}, el('td', {}, new Date(h.ts).toLocaleString()), el('td', {}, h.by ?? '未知'),
-      el('td', {}, ...Object.entries(h.changes).map(([k, c]) => el('div', {}, title(k) + '：' + show(c.from) + ' → ' + show(c.to))))))]
+      el('td', {}, ...Object.entries(h.changes).map(([k, c]) => el('div', {}, title(k) + '：' + change(c))))))]
     : [el('tr', {}, el('td', { className: 'dim' }, '还没有在这里改过'))]))
   refresh()
 }
