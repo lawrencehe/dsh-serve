@@ -1,4 +1,4 @@
-import { type Context } from '@deepseek-ai/cordis';
+import { type Context, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type ComponentPayload } from './protocol.ts';
 import { type DebugParamsConfig } from './debug-params.ts';
@@ -34,10 +34,11 @@ export interface Config {
     dataDir?: string;
     cwd?: string;
     registerUserWorkspaces: boolean;
-    agentPreset: string;
+    /** Volatile 的几项能在配置页上改，用的时候每次 .get() 现取，不要存起来 */
+    agentPreset: Volatile<string>;
     appName: string;
-    componentEventAliases: string[];
-    contextKeys: string[];
+    componentEventAliases: Volatile<string[]>;
+    contextKeys: Volatile<string[]>;
     pingIntervalMs: number;
     maxBodyBytes: number;
     legacyComponentChannels: string[];
@@ -48,7 +49,17 @@ export interface Config {
     clientSessionsReadonly: boolean;
     debugParams: DebugParamsConfig;
     gzipRequestUrls: string[];
+    configPage: {
+        route: string;
+        admins: string[];
+    };
 }
+/** 写在配置文件里的样子：全部可以省略 */
+export type ConfigInput = Partial<Omit<Config, 'agentPreset' | 'componentEventAliases' | 'contextKeys'>> & {
+    agentPreset?: string;
+    componentEventAliases?: string[];
+    contextKeys?: string[];
+};
 export declare const DEFAULT_CONTEXT_KEYS: string[];
-export declare const Config: z<Config>;
+export declare const Config: z<ConfigInput, Config>;
 export declare function apply(ctx: Context, config: Config): void;

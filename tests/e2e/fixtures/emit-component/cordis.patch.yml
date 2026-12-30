@@ -1,0 +1,3 @@
+- insert:
+    - id: e2e-emit-component
+      name: '@dsh-serve/e2e-emit-component'

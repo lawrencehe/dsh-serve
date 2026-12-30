@@ -353,16 +353,26 @@ agent 发布前，研发在工作台新建会话时填好用户、语种等参�
 
 释放后每个会话仍残留约 0.11 MB，来自 dsh 上游的会话投影缓存（见第十节）。
 
+### 客户端接入配置页（client-api 0.15.0 起）
+
+入口预设、组件事件名、上下文字段这几项漏配时，接口照常返回 200，但客户端拿到的是没有业务能力的回答，或者空白回答，很难看出是配置问题。所以做成工作台上的页面 `/client-config/`（登记在「平台页面」里），并在预设没选或不可用时告警。
+
+- **立即生效**：这几项声明成 dsh 的 volatile 字段，用的时候现取。保存只更新值，不重新加载插件，正在进行的回答不断。
+- **只有一份配置**：保存走 dsh 自带的设置服务，写回 `cordis.patch.yml`，不另存一份。
+- **按表扩展**：以后的配置项加在 `src/client-config.ts` 的 `FIELDS` 里。
+
+权限、记录、限制和加配置项的步骤见 `plugins/client-api/README.md`。
+
 ### 主要配置项
 
 在 profile 的 `cordis.patch.yml` 里按 id `dsh-serve-client-api` 覆盖。**注意 `config` 是整个替换，不是合并**，漏写的项回到默认值；所以存储开关放在环境变量里，不放配置。
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `agentPreset` | 空 | **业务方必填**：入口插件声明的 preset 名。留空则不挂 |
+| `agentPreset` | 空 | **业务方必填**：入口插件声明的 preset 名。留空则不挂。能在配置页上改 |
 | `appName` | `DSH Serve` | `/v1/info` 返回的名字 |
-| `contextKeys` | 一组常见字段 | 拼进首条消息的上下文字段，按自己网关注入的改 |
-| `componentEventAliases` | `[]` | 额外当作组件事件接收的事件名 |
+| `contextKeys` | 一组常见字段 | 拼进首条消息的上下文字段，按自己网关注入的改。能在配置页上改 |
+| `componentEventAliases` | `[]` | 额外当作组件事件接收的事件名。能在配置页上改 |
 | `legacyComponentChannels` | `[]` | 保持「组件夹在正文里」旧格式的渠道，只作临时回退 |
 | `idleReleaseMs`、`maxConcurrentTurns` | 10 分钟、50 | 见上 |
 | `fileUrlSeconds` | 24 小时 | 附件签名地址有效期 |
@@ -1034,7 +1044,7 @@ router_user_routes(
 5. **应用**：NAS 的 PV / PVC → dsh 的 StatefulSet 和两个 Service → 登录代理 → Ingress。过一遍第五节的检查清单。
 6. **装服务化插件**（按顺序）：`session-postgres` → `attachment-oss` → `client-api` → `proxy-auth` → `ops-log` → `metrics`，联调时加 `component-debug`。重启一次，然后 `deploy/plugin-release.sh adopt` 把这个首次版本登记下来。
 7. **配模型**：登录工作台，「设置 → 模型」加提供商；能看图的模型声明图片输入。
-8. **装业务插件**，把 client-api 的 `agentPreset` 配成入口 preset，重启。
+8. **装业务插件**，在工作台「平台页面 → 客户端接入配置」里把预设模式选成入口 preset；业务插件用自己的事件名发组件的，把事件名也填上。再从客户端接口问一次，确认是业务智能体在回答。
 9. **接网关**：建议先装用户路由组件（`deploy/router/README.md`），登记 0 号实例，网关的后端地址指向它，每个请求带 `X-User-Id` 和 Bearer key，以后加实例不用再改网关。不装的话直接指向 dsh 的 Service，**这种接法只能有一个实例**。
 10. **验收**：三个自测 + 平台回归全过；工作台里看一个网关来的会话，核对模型实际拿到的工具里没有 shell 和文件工具；用两个不同用户确认互相看不到会话和附件。
 11. **定容量**：按第十四节给规格，用户数超过一个实例的建议值就加实例（`deploy/README.md`「加实例、减实例」）；有条件就用 `deploy/acceptance/loadtest/` 按自己的业务插件重测。

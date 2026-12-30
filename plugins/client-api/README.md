@@ -182,7 +182,7 @@ debugParams:
 
 ## 配置项
 
-全部有默认值，定义在 `src/index.ts` 的 `Config`；部署方在 profile 的 `cordis.patch.yml` 里按 id `dsh-serve-client-api` 覆盖（`config` 整个替换）。
+全部有默认值，定义在 `src/index.ts` 的 `Config`；部署方在 profile 的 `cordis.patch.yml` 里按 id `dsh-serve-client-api` 覆盖（`config` 整个替换）。标「页面可改」的也能在配置页上改，见下文。
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
@@ -191,8 +191,10 @@ debugParams:
 | `dataDir` | `$DSH_HOME/client-api` | 会话索引目录，每个用户一个 JSON 文件；存 PG 时只在导入时读 |
 | `cwd` | 进程当前目录 | 工作目录的根，用户的会话建在 `{cwd}/users/{userKey}` 下 |
 | `registerUserWorkspaces` | `true` | 把用户目录登记成 dsh 工作区；profile 没有工作区注册表时自动跳过 |
-| `agentPreset` | 空 | 新会话挂的 preset；留空或 profile 没有 preset 注册表时不挂 |
-| `contextKeys` | `scene`、`channel`、`user_id`、`role_id`、`reference_time`、`language` | 拼进首条消息的 inputs 字段 |
+| `agentPreset` | 空 | 页面可改。新会话挂的 preset；留空或 profile 没有 preset 注册表时不挂 |
+| `contextKeys` | `scene`、`channel`、`user_id`、`role_id`、`reference_time`、`language` | 页面可改。拼进首条消息的 inputs 字段 |
+| `componentEventAliases` | `[]` | 页面可改。除 `dsh-serve/component` 外，还当作组件事件接收的事件名 |
+| `configPage` | `{route: /client-config, admins: []}` | 配置页的路径（留空则没有这个页面）；`admins` 是能改的工作台账号，留空则登录了的都能改 |
 | `pingIntervalMs` | `10000` | 流式响应保活间隔 |
 | `maxBodyBytes` | 4 MiB | 请求体上限 |
 | `idleReleaseMs` | `600000` | 会话空闲多久（10 分钟）后从内存释放，下次续聊时从会话日志恢复，内容不丢。`0` 不释放，内存只增不减直到重启 |
@@ -201,6 +203,19 @@ debugParams:
 | `clientSessionsReadonly` | `true` | 工作台上只能查看用户会话；关掉后恢复成能改（要重启） |
 | `debugParams` | 关闭 | 工作台上的调试参数，见上文 |
 | `gzipRequestUrls` | `[]` | 发往这些地址及其下级路径的请求，JSON 正文用 gzip 压缩（0.14.0 起），见下文 |
+
+## 客户端接入配置页（0.15.0 起）
+
+工作台「平台页面」→「客户端接入配置」（`/client-config/`）。能改预设模式、组件事件名、传给模型的上下文字段；保存后对下一次提问生效，不用重启，正在进行的回答不受影响。
+
+- **和工作台「设置」里的默认预设互不影响**：那里管工作台自己新建的会话，这里管从客户端接口进来的会话。
+- **存在哪**：经 dsh 自带的设置服务写进 profile 的 `cordis.patch.yml`，和手工改的是同一份，没在页面上的配置原样保留。文件里的注释可能不保留。
+- **告警**：预设没选、不存在或不可用时，页面顶部提示。
+- **权限**：要登录工作台；配了 `configPage.admins` 后只有名单里的账号能改，其他人只能看。名单只防误操作，不是安全边界，也不能在页面上改。账号名来自登录代理，没有登录代理时配了名单就谁都改不了。
+- **记录**：谁、什么时候、从什么改成什么，追加在 `{dataDir}/config-history.jsonl`，页面显示最近 20 条。
+- **限制**：装了 `component-debug` 时，它的同名配置 `componentEventAliases` 要另外改。多个实例共用一份插件目录时，其他实例要重启才读到新值（未验证）。
+
+**加一个配置项**：在 `src/index.ts` 的 `Config` 里给它加 `.volatile()`，用的地方每次 `.get()` 现取，在 `current` 里带上，再在 `src/client-config.ts` 的 `FIELDS` 加一行。页面按这张表显示，已有的类型（选预设、一组名字）不用改页面。启动时只读一次的配置（路由、目录、密钥名）不适合放进来。
 
 ## 模型请求正文 gzip（0.14.0 起，可选，默认不开）
 

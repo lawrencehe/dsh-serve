@@ -266,7 +266,7 @@ kubectl -n <命名空间> rollout restart sts/<dsh 名>   # 命令行装的，�
 deploy/plugin-release.sh adopt                               # 把这个初始版本登记为「已完成」
 ```
 
-业务入口插件装好后，把 client-api 新会话挂的入口 preset（环境文件的 `DSH_SERVE_AGENT_PRESET`，插件没有默认值）写进 NAS 上的 `$DSH_HOME/profiles/web/cordis.patch.yml`，或在网页「设置」里改 client-api 的 `agentPreset`，再重启。留空时新会话不挂 preset，用 profile 的默认 agent。
+业务入口插件装好后，把 client-api 新会话挂的入口 preset（环境文件的 `DSH_SERVE_AGENT_PRESET`，插件没有默认值）写进 NAS 上的 `$DSH_HOME/profiles/web/cordis.patch.yml`，再重启；或者在工作台「平台页面 → 客户端接入配置」里选（client-api 0.15.0 起，不用重启）。工作台「设置」里的默认预设只管工作台自己的会话，改它不起作用。留空时新会话不挂 preset，用 profile 的默认 agent。
 
 要点：
 

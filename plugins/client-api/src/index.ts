@@ -30,7 +30,7 @@ import { mkdir } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { symbols, type Context } from '@deepseek-ai/cordis'
+import { symbols, type Context, type Volatile } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, ResumeAgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -50,6 +50,7 @@ import {
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem, type Attachments, type StoredFile } from './files.ts'
 import { PgConversationStore, pgFromEnv } from './pg-store.ts'
 import { ConversationStore, userKey, type ConversationRecord, type MessageRecord } from './store.ts'
+import { installConfigPage } from './client-config.ts'
 import { installDebugParams, type DebugParamsConfig } from './debug-params.ts'
 import { guardWorkbench } from './workbench-readonly.ts'
 import { installGzipRequest } from './gzip-request.ts'
@@ -90,10 +91,11 @@ export interface Config {
   dataDir?: string
   cwd?: string
   registerUserWorkspaces: boolean
-  agentPreset: string
+  /** Volatile 的几项能在配置页上改，用的时候每次 .get() 现取，不要存起来 */
+  agentPreset: Volatile<string>
   appName: string
-  componentEventAliases: string[]
-  contextKeys: string[]
+  componentEventAliases: Volatile<string[]>
+  contextKeys: Volatile<string[]>
   pingIntervalMs: number
   maxBodyBytes: number
   legacyComponentChannels: string[]
@@ -104,11 +106,15 @@ export interface Config {
   clientSessionsReadonly: boolean
   debugParams: DebugParamsConfig
   gzipRequestUrls: string[]
+  configPage: { route: string; admins: string[] }
 }
+
+/** 写在配置文件里的样子：全部可以省略 */
+export type ConfigInput = Partial<Omit<Config, 'agentPreset' | 'componentEventAliases' | 'contextKeys'>> & { agentPreset?: string; componentEventAliases?: string[]; contextKeys?: string[] }
 
 export const DEFAULT_CONTEXT_KEYS = ['scene', 'channel', 'user_id', 'role_id', 'reference_time', 'language']
 
-export const Config: z<Config> = z.object({
+export const Config: z<ConfigInput, Config> = z.object({
   apiKeyEnv: z.string().role('credential-ref').default('DSH_SERVE_CLIENT_API_KEY')
     .description('接口 key 的凭据名：网关的 DIFY_API_KEY 要等于它的值。没配时所有请求返回 401'),
   routePrefix: z.string().default('/v1').description('路由前缀，对应 Dify 的 /v1'),
@@ -116,11 +122,11 @@ export const Config: z<Config> = z.object({
   cwd: z.string().description('工作目录的根，默认进程当前目录；每个用户的会话建在 {cwd}/users/{userKey} 下'),
   registerUserWorkspaces: z.boolean().default(true)
     .description('把用户目录登记成 dsh 工作区（工作台左侧按用户分组）。用户太多时可关掉，目录和会话不受影响'),
-  agentPreset: z.string().default('').description('新会话挂的 Agent preset，填业务入口插件声明的那个；留空则不挂（用 profile 顶层的提示词和工具）'),
+  agentPreset: z.string().default('').volatile().description('新会话挂的 Agent preset，填业务入口插件声明的那个；留空则不挂（用 profile 顶层的提示词和工具）'),
   appName: z.string().default('DSH Serve').description('GET /info 返回的应用名'),
-  componentEventAliases: z.array(z.string()).default([])
+  componentEventAliases: z.array(z.string()).default([]).volatile()
     .description('除 dsh-serve/component 外，还当作组件事件接收的 cordis 事件名（业务插件沿用旧事件名时填）'),
-  contextKeys: z.array(z.string()).default(DEFAULT_CONTEXT_KEYS).description('网关注入的 inputs 里，拼进首条消息给模型看的字段'),
+  contextKeys: z.array(z.string()).default(DEFAULT_CONTEXT_KEYS).volatile().description('网关注入的 inputs 里，拼进首条消息给模型看的字段'),
   pingIntervalMs: z.natural().default(10000).description('流式响应的保活间隔'),
   maxBodyBytes: z.natural().default(4 * 1024 * 1024).description('请求体上限'),
   legacyComponentChannels: z.array(z.string()).default([])
@@ -146,6 +152,10 @@ export const Config: z<Config> = z.object({
   }).description('调试参数，默认关闭'),
   gzipRequestUrls: z.array(z.string()).default([])
     .description('发往这些地址（及其下级路径）的请求，JSON 正文用 gzip 压缩。模型接口前的防火墙把正常提示词误判成注入时填；对端必须支持 Content-Encoding: gzip 的请求'),
+  configPage: z.object({
+    route: z.string().default('/client-config').description('配置页的路径；留空则没有这个页面'),
+    admins: z.array(z.string()).default([]).description('能改配置的工作台账号，其他账号只能看；留空则登录了的都能改'),
+  }).description('客户端接入配置页'),
 })
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000)
@@ -277,7 +287,7 @@ export function apply(ctx: Context, config: Config): void {
   const answering = new Map<string, RunningTurn>()
   const debug = config.debugParams.enabled
     ? installDebugParams(ctx, {
-      dir: join(dataDir, 'debug-params'), config: config.debugParams, contextKeys: config.contextKeys,
+      dir: join(dataDir, 'debug-params'), config: config.debugParams, contextKeys: () => config.contextKeys.get(),
       isClientSession: async (id) => {
         if (busy.has(id) || live.has(id)) return true
         await ensureReady()
@@ -285,6 +295,10 @@ export function apply(ctx: Context, config: Config): void {
       },
     })
     : undefined
+  installConfigPage(ctx, {
+    route: config.configPage.route, admins: config.configPage.admins, historyFile: join(dataDir, 'config-history.jsonl'),
+    current: () => ({ agentPreset: config.agentPreset.get(), componentEventAliases: config.componentEventAliases.get(), contextKeys: config.contextKeys.get() }),
+  })
   ctx.provide('dshServeTurnUser', {
     getUser(sessionId) {
       const turn = answering.get(sessionId)
@@ -420,9 +434,11 @@ export function apply(ctx: Context, config: Config): void {
       return already
     }
     const selection = ctx.agentDefaultModel.currentSelection()
+    // 只取一次：会话记录的和真正挂上的必须是同一个
+    const preset = config.agentPreset.get()
     const setup = async (agentCtx: Context): Promise<void> => {
       const presets = ctx.get('agentPresets')
-      if (config.agentPreset && presets) await presets.mount(agentCtx, config.agentPreset)
+      if (preset && presets) await presets.mount(agentCtx, preset)
       installModelSelection(agentCtx)
     }
     let handle: { agent: Agent; dispose(): Promise<void> }
@@ -430,7 +446,7 @@ export function apply(ctx: Context, config: Config): void {
     if (isNew) {
       dir = join(cwd, 'users', userKey(user))
       await mkdir(dir, { recursive: true })
-      const meta = config.agentPreset && ctx.get('agentPresets') ? { cwd: dir, agentPreset: config.agentPreset } : { cwd: dir }
+      const meta = preset && ctx.get('agentPresets') ? { cwd: dir, agentPreset: preset } : { cwd: dir }
       handle = await ctx.agents.create({ sessionId: id, meta, agentOptions: { ...selection }, setup })
     } else {
       // 续聊沿用会话创建时的工作目录：0.4.x 的旧会话仍在 cwd 下
@@ -474,7 +490,7 @@ export function apply(ctx: Context, config: Config): void {
         onDelta(chunk.text)
       }
     })
-    const offComponents = [COMPONENT_EVENT, ...config.componentEventAliases].map(event => ctx.on(event as typeof COMPONENT_EVENT, (payload) => {
+    const offComponents = [COMPONENT_EVENT, ...config.componentEventAliases.get()].map(event => ctx.on(event as typeof COMPONENT_EVENT, (payload) => {
       if (payload?.sessionId === agent.session.id && !turn.stopped) onComponent(emittedComponent(payload))
     }))
     const offComponent = (): void => { for (const off of offComponents) off() }
@@ -543,7 +559,7 @@ export function apply(ctx: Context, config: Config): void {
         res.on('close', () => { closed = true })
         ping = setInterval(() => write(SSE_PING), config.pingIntervalMs)
       }
-      const text = (isNew ? contextBlock(inputs, config.contextKeys) : '') + query
+      const text = (isNew ? contextBlock(inputs, config.contextKeys.get()) : '') + query
       const legacy = isLegacy(inputs)
       const splitter = new ComponentSplitter()
       const parts: StreamPart[] = []

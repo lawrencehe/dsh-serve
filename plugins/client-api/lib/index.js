@@ -38,6 +38,7 @@ import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componen
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem } from "./files.js";
 import { PgConversationStore, pgFromEnv } from "./pg-store.js";
 import { ConversationStore, userKey } from "./store.js";
+import { installConfigPage } from "./client-config.js";
 import { installDebugParams } from "./debug-params.js";
 import { guardWorkbench } from "./workbench-readonly.js";
 import { installGzipRequest } from "./gzip-request.js";
@@ -55,11 +56,11 @@ export const Config = z.object({
     cwd: z.string().description('工作目录的根，默认进程当前目录；每个用户的会话建在 {cwd}/users/{userKey} 下'),
     registerUserWorkspaces: z.boolean().default(true)
         .description('把用户目录登记成 dsh 工作区（工作台左侧按用户分组）。用户太多时可关掉，目录和会话不受影响'),
-    agentPreset: z.string().default('').description('新会话挂的 Agent preset，填业务入口插件声明的那个；留空则不挂（用 profile 顶层的提示词和工具）'),
+    agentPreset: z.string().default('').volatile().description('新会话挂的 Agent preset，填业务入口插件声明的那个；留空则不挂（用 profile 顶层的提示词和工具）'),
     appName: z.string().default('DSH Serve').description('GET /info 返回的应用名'),
-    componentEventAliases: z.array(z.string()).default([])
+    componentEventAliases: z.array(z.string()).default([]).volatile()
         .description('除 dsh-serve/component 外，还当作组件事件接收的 cordis 事件名（业务插件沿用旧事件名时填）'),
-    contextKeys: z.array(z.string()).default(DEFAULT_CONTEXT_KEYS).description('网关注入的 inputs 里，拼进首条消息给模型看的字段'),
+    contextKeys: z.array(z.string()).default(DEFAULT_CONTEXT_KEYS).volatile().description('网关注入的 inputs 里，拼进首条消息给模型看的字段'),
     pingIntervalMs: z.natural().default(10000).description('流式响应的保活间隔'),
     maxBodyBytes: z.natural().default(4 * 1024 * 1024).description('请求体上限'),
     legacyComponentChannels: z.array(z.string()).default([])
@@ -85,6 +86,10 @@ export const Config = z.object({
     }).description('调试参数，默认关闭'),
     gzipRequestUrls: z.array(z.string()).default([])
         .description('发往这些地址（及其下级路径）的请求，JSON 正文用 gzip 压缩。模型接口前的防火墙把正常提示词误判成注入时填；对端必须支持 Content-Encoding: gzip 的请求'),
+    configPage: z.object({
+        route: z.string().default('/client-config').description('配置页的路径；留空则没有这个页面'),
+        admins: z.array(z.string()).default([]).description('能改配置的工作台账号，其他账号只能看；留空则登录了的都能改'),
+    }).description('客户端接入配置页'),
 });
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 function sendJson(res, status, body) {
@@ -202,7 +207,7 @@ export function apply(ctx, config) {
     const answering = new Map();
     const debug = config.debugParams.enabled
         ? installDebugParams(ctx, {
-            dir: join(dataDir, 'debug-params'), config: config.debugParams, contextKeys: config.contextKeys,
+            dir: join(dataDir, 'debug-params'), config: config.debugParams, contextKeys: () => config.contextKeys.get(),
             isClientSession: async (id) => {
                 if (busy.has(id) || live.has(id))
                     return true;
@@ -211,6 +216,10 @@ export function apply(ctx, config) {
             },
         })
         : undefined;
+    installConfigPage(ctx, {
+        route: config.configPage.route, admins: config.configPage.admins, historyFile: join(dataDir, 'config-history.jsonl'),
+        current: () => ({ agentPreset: config.agentPreset.get(), componentEventAliases: config.componentEventAliases.get(), contextKeys: config.contextKeys.get() }),
+    });
     ctx.provide('dshServeTurnUser', {
         getUser(sessionId) {
             const turn = answering.get(sessionId);
@@ -368,10 +377,12 @@ export function apply(ctx, config) {
             return already;
         }
         const selection = ctx.agentDefaultModel.currentSelection();
+        // 只取一次：会话记录的和真正挂上的必须是同一个
+        const preset = config.agentPreset.get();
         const setup = async (agentCtx) => {
             const presets = ctx.get('agentPresets');
-            if (config.agentPreset && presets)
-                await presets.mount(agentCtx, config.agentPreset);
+            if (preset && presets)
+                await presets.mount(agentCtx, preset);
             installModelSelection(agentCtx);
         };
         let handle;
@@ -379,7 +390,7 @@ export function apply(ctx, config) {
         if (isNew) {
             dir = join(cwd, 'users', userKey(user));
             await mkdir(dir, { recursive: true });
-            const meta = config.agentPreset && ctx.get('agentPresets') ? { cwd: dir, agentPreset: config.agentPreset } : { cwd: dir };
+            const meta = preset && ctx.get('agentPresets') ? { cwd: dir, agentPreset: preset } : { cwd: dir };
             handle = await ctx.agents.create({ sessionId: id, meta, agentOptions: { ...selection }, setup });
         }
         else {
@@ -429,7 +440,7 @@ export function apply(ctx, config) {
                 onDelta(chunk.text);
             }
         });
-        const offComponents = [COMPONENT_EVENT, ...config.componentEventAliases].map(event => ctx.on(event, (payload) => {
+        const offComponents = [COMPONENT_EVENT, ...config.componentEventAliases.get()].map(event => ctx.on(event, (payload) => {
             if (payload?.sessionId === agent.session.id && !turn.stopped)
                 onComponent(emittedComponent(payload));
         }));
@@ -514,7 +525,7 @@ export function apply(ctx, config) {
                 res.on('close', () => { closed = true; });
                 ping = setInterval(() => write(SSE_PING), config.pingIntervalMs);
             }
-            const text = (isNew ? contextBlock(inputs, config.contextKeys) : '') + query;
+            const text = (isNew ? contextBlock(inputs, config.contextKeys.get()) : '') + query;
             const legacy = isLegacy(inputs);
             const splitter = new ComponentSplitter();
             const parts = [];

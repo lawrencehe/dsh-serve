@@ -30,7 +30,8 @@ export declare function checkInputs(raw: unknown, config: DebugParamsConfig): Re
 export interface DebugParamsHost {
     dir: string;
     config: DebugParamsConfig;
-    contextKeys: readonly string[];
+    /** 能在配置页上改，每次现取 */
+    contextKeys(): readonly string[];
     /** 是不是经 client-api 建的用户会话；查不了就抛错 */
     isClientSession(id: string): Promise<boolean>;
 }

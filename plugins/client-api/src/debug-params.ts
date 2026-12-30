@@ -90,7 +90,8 @@ export function checkInputs(raw: unknown, config: DebugParamsConfig): Record<str
 export interface DebugParamsHost {
   dir: string
   config: DebugParamsConfig
-  contextKeys: readonly string[]
+  /** 能在配置页上改，每次现取 */
+  contextKeys(): readonly string[]
   /** 是不是经 client-api 建的用户会话；查不了就抛错 */
   isClientSession(id: string): Promise<boolean>
 }
@@ -103,7 +104,7 @@ export interface DebugParamsService {
 export function installDebugParams(ctx: Context, host: DebugParamsHost): DebugParamsService {
   const { config } = host
   const entries = new Map<string, DebugParams>()
-  const hidden = config.fields.filter(f => !host.contextKeys.includes(f.key)).map(f => f.key)
+  const hidden = config.fields.filter(f => !host.contextKeys().includes(f.key)).map(f => f.key)
   if (hidden.length) ctx.logger.warn('client-api: 调试参数 %s 不在 contextKeys 里，只有插件读得到，模型看不到', hidden.join(','))
 
   const fileOf = (id: string): string => join(host.dir, id + '.json')
@@ -167,7 +168,7 @@ export function installDebugParams(ctx: Context, host: DebugParamsHost): DebugPa
     const first = messages.find(m => m.source.kind === 'user')
     if (!first) return decision
     nameSession(id, first.content.map(part => (part.type === 'text' ? part.text : '')).join(' '))
-    const block = contextBlock(entry.inputs, host.contextKeys)
+    const block = contextBlock(entry.inputs, host.contextKeys())
     if (!block) return decision
     let done = false
     return {
@@ -213,7 +214,7 @@ export function installDebugParams(ctx: Context, host: DebugParamsHost): DebugPa
       const id = new URL(req.url ?? '/', 'http://placeholder').searchParams.get('sessionId')
       if (id === null) {
         return send(res, 200, {
-          enabled: true, users: config.users, anyUser: config.anyUser, fields: config.fields, allowCustom: config.allowCustom, contextKeys: host.contextKeys,
+          enabled: true, users: config.users, anyUser: config.anyUser, fields: config.fields, allowCustom: config.allowCustom, contextKeys: host.contextKeys(),
         })
       }
       if (!validId(id)) throw new Rejected(400, 'invalid_param', 'sessionId 不合法')
