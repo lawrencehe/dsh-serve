@@ -54,6 +54,7 @@ import { installConfigPage } from './client-config.ts'
 import { installDebugParams, type DebugParamsConfig } from './debug-params.ts'
 import { guardWorkbench } from './workbench-readonly.ts'
 import { installGzipRequest } from './gzip-request.ts'
+import { startChatLog, type ChatLog } from './chat-log.ts'
 
 export * from './protocol.ts'
 export { ConversationStore, userKey } from './store.ts'
@@ -282,6 +283,8 @@ export function apply(ctx: Context, config: Config): void {
   /** 正在释放的会话：同一会话这时来新消息，要等释放完再恢复，否则会撞上会话写入锁 */
   const closing = new Map<string, Promise<void>>()
   const running = new Map<string, RunningTurn>()
+  /** 本插件正在停：这之后的失败是停止造成的 */
+  let stopping = false
   const busy = new Set<string>()
   /** 会话 id → 正在回答的那一轮；只在内存里，不落盘、不进会话日志。同一会话同时只有一轮（见 busy） */
   const answering = new Map<string, RunningTurn>()
@@ -479,9 +482,10 @@ export function apply(ctx: Context, config: Config): void {
   /** 跑一轮：逐字回调 onDelta、插件直接发来的组件回调 onComponent；返回模型输出的原文和错误（如有） */
   async function runTurn(
     agent: Agent, text: string, files: StoredFile[], turn: RunningTurn, onDelta: (t: string) => void, onComponent: (p: StreamPart) => void,
-  ): Promise<{ answer: string; error?: unknown }> {
+  ): Promise<{ answer: string; error?: unknown; reason?: string }> {
     let answer = ''
     let error: unknown
+    let reason: string | undefined
     const offStream = ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
       if (subject !== agent || frame.type !== 'chunk' || turn.stopped) return
       const chunk = frame.chunk
@@ -496,7 +500,9 @@ export function apply(ctx: Context, config: Config): void {
     const offComponent = (): void => { for (const off of offComponents) off() }
     const offErr = ctx.on('agent/error', ({ agent: subject, error: e }) => { if (subject === agent) error = e })
     const offEnd = ctx.on('session/event', (session, event) => {
-      if (session === agent.session && event.type === 'turn/end' && event.data.reason.kind === 'error') error = event.data.reason.error
+      if (session !== agent.session || event.type !== 'turn/end') return
+      reason = event.data.reason.kind
+      if (event.data.reason.kind === 'error') error = event.data.reason.error
     })
     try {
       await agent.whenIdle()
@@ -511,15 +517,16 @@ export function apply(ctx: Context, config: Config): void {
       answering.delete(agent.session.id)
       offStream(); offComponent(); offErr(); offEnd()
     }
-    return { answer, error }
+    return { answer, error, ...(reason ? { reason } : {}) }
   }
 
-  async function chatMessages(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
+  async function chatMessages(res: ServerResponse, body: Record<string, unknown>, chatLog: ChatLog): Promise<void> {
+    const reject = (status: number, code: string, message: string): void => { chatLog.rejected(status, code); sendError(res, status, code, message) }
     const query = str(body.query).trim()
     const user = str(body.user)
     const inputs = obj(body.inputs)
-    if (!query) return sendError(res, 400, 'invalid_param', 'query is required')
-    if (!user) return sendError(res, 400, 'invalid_param', 'user is required')
+    if (!query) return reject(400, 'invalid_param', 'query is required')
+    if (!user) return reject(400, 'invalid_param', 'user is required')
     await store.loadUser(user)
     let conversationId = str(body.conversation_id)
     const isNew = !conversationId
@@ -529,18 +536,18 @@ export function apply(ctx: Context, config: Config): void {
       conv = { id: conversationId, user, name: conversationName(query), inputs, status: 'normal', created_at: nowSeconds(), updated_at: nowSeconds(), messages: [] }
     } else {
       conv = store.get(conversationId, user)
-      if (!conv) return sendError(res, 404, 'not_found', 'Conversation Not Exists.')
+      if (!conv) return reject(404, 'not_found', 'Conversation Not Exists.')
     }
     if (!isNew && isArchived(conversationId)) {
       ctx.logger.warn('client-api: 会话已被归档，拒绝提问 session=%s', conversationId)
-      return sendError(res, 400, 'conversation_archived', '这个会话已被归档，不能继续提问，请新建会话')
+      return reject(400, 'conversation_archived', '这个会话已被归档，不能继续提问，请新建会话')
     }
     const files = await resolveFiles(body.files, user)
-    if (busy.has(conversationId)) return sendError(res, 400, 'conversation_busy', '上一条回复还没结束')
+    if (busy.has(conversationId)) return reject(400, 'conversation_busy', '上一条回复还没结束')
     // busy 里每项就是一轮正在进行的回答
     if (config.maxConcurrentTurns > 0 && busy.size >= config.maxConcurrentTurns) {
       ctx.logger.warn('client-api: 同时回答数已达上限 %d，拒绝新提问', config.maxConcurrentTurns)
-      return sendError(res, 429, 'too_many_requests', '当前使用的人较多，请稍后再试')
+      return reject(429, 'too_many_requests', '当前使用的人较多，请稍后再试')
     }
     busy.add(conversationId)
     const r: TurnRefs = { taskId: randomUUID(), messageId: randomUUID(), conversationId, createdAt: nowSeconds() }
@@ -592,7 +599,7 @@ export function apply(ctx: Context, config: Config): void {
         waiting.push(p)
         if (!splitter.pending) deliverWaiting()
       }
-      const { answer, error } = await runTurn(agent, text, files, turn, onDelta, onComponent)
+      const { answer, error, reason } = await runTurn(agent, text, files, turn, onDelta, onComponent)
       deliver(splitter.end())
       deliverWaiting()
       const converted = partsToEvents(parts)
@@ -617,8 +624,13 @@ export function apply(ctx: Context, config: Config): void {
       } else {
         sendJson(res, 200, { event: 'message', ...refs(r), mode: 'advanced-chat', answer: converted.answer, events: converted.events, metadata })
       }
+      chatLog.finished({
+        sessionId: conversationId, messageId: r.messageId, chars: parts.reduce((n, p) => n + (p.kind === 'text' ? p.text.trim().length : 0), 0),
+        components: parts.filter(p => p.kind === 'component').length, stopped: turn.stopped, error, ...(reason ? { reason } : {}),
+      })
     } catch (e) {
-      if (e instanceof ConversationBusy) return sendError(res, 400, 'conversation_busy', '这个会话正在别处回答，请稍后再试')
+      if (e instanceof ConversationBusy) return reject(400, 'conversation_busy', '这个会话正在别处回答，请稍后再试')
+      chatLog.failed(e, 500, { sessionId: conversationId, stopping })
       ctx.logger.warn('client-api: chat failed: %s', e instanceof Error ? e.stack : e)
       if (streaming && res.headersSent) {
         write(sseFrame({ event: 'error', ...refs(r), status: 500, code: 'internal', message: errText(e) }))
@@ -640,7 +652,22 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  /** 对话请求多记一份收发记录；请求怎么处理、错误怎么返回都不变 */
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const path = (req.url ?? '/').split('?')[0]!.slice(prefix.length).replace(/\/+$/, '')
+    if (req.method !== 'POST' || path !== '/chat-messages') return dispatch(req, res)
+    const chatLog = startChatLog(ctx, req, res)
+    try {
+      await dispatch(req, res, chatLog)
+    } catch (e) {
+      if (e instanceof BodyTooLarge) chatLog.rejected(413, 'request_too_large')
+      else if (e instanceof BadFile || e instanceof SyntaxError) chatLog.rejected(400, 'invalid_param')
+      else chatLog.failed(e, 500, { stopping })
+      throw e
+    }
+  }
+
+  async function dispatch(req: IncomingMessage, res: ServerResponse, chatLog?: ChatLog): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://placeholder')
     const path = url.pathname.slice(prefix.length).replace(/\/+$/, '') || '/'
     const method = req.method ?? 'GET'
@@ -649,15 +676,17 @@ export function apply(ctx: Context, config: Config): void {
     const body = method === 'POST' || method === 'DELETE' ? await readJson(req, config.maxBodyBytes) : {}
     const user = str(body.user) || q.get('user') || ''
     let m: RegExpMatchArray | null
+    chatLog?.received({ user, sessionId: str(body.conversation_id), chars: str(body.query).trim().length, files: Array.isArray(body.files) ? body.files.length : 0, streaming: body.response_mode === 'streaming' })
     // 路由组件按请求头选实例，这里按 user 取数据：两个不是同一个人就不能往下走。只看真正用来取数据的那个 user；
     // 静态接口不用 user，查询参数里带什么都不管
     if (user && /^\/(chat-messages|conversations|messages)(\/|$)/.test(path) && !userHeaderMatches(req.headers['x-user-id'], user)) {
       ctx.logger.warn('client-api: X-User-Id 和 user 不一致，拒绝 %s %s', method, path)
+      chatLog?.rejected(400, 'user_mismatch')
       return sendError(res, 400, 'user_mismatch', 'X-User-Id does not match user')
     }
 
-    if (method === 'POST' && path === '/chat-messages') {
-      const turn = chatMessages(res, body)
+    if (chatLog) {
+      const turn = chatMessages(res, body, chatLog)
       active.add(turn)
       try { return await turn } finally { active.delete(turn) }
     }
@@ -739,5 +768,5 @@ export function apply(ctx: Context, config: Config): void {
       return () => { clearInterval(timer) }
     }, 'client-api.release-idle')
   }
-  ctx.effect(() => () => { for (const turn of running.values()) turn.agent.cancel({ kind: 'user' }) }, 'client-api.cancel-running')
+  ctx.effect(() => () => { stopping = true; for (const turn of running.values()) turn.agent.cancel({ kind: 'user' }) }, 'client-api.cancel-running')
 }

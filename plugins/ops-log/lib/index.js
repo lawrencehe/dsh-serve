@@ -10,19 +10,23 @@
  *   G request  每个 HTTP 请求和 WebSocket 连接：账号（登录代理的 X-DSH-Serve-User，校验信任头）、IP、方法、路径、状态、耗时
  *   H boot     启动 / 停止记录：dsh 版本、各插件安装来源和版本、文件哈希、启动时各插件状态
  *   I alert    告警：日志里出现「已知会出事」的内容时记一条、写 stderr、可选地推到 webhook（规则见 lib/util.js 的 DEFAULT_ALERT_RULES）
- * 写 <dir>/ops-YYYYMMDD.jsonl（SGT 日期），每行一条 JSON；口令类内容打码，单条截断 10KB；超过 retentionDays 的文件每天清理。
+ * 写 <dir>/ops-YYYYMMDD.jsonl（SGT 日期），每行一条 JSON；口令类内容打码，单段文本截断 10KB、整条 64KB；超过 retentionDays 或总量上限的文件定时清理。写盘是攒批异步的（lib/writer.js）。
+ *   L app      业务日志：服务 dshServeLog，给业务插件记自己的日志，写 <dir>/app-YYYYMMDD.jsonl（lib/app-log.js）
  *   K issues   平台问题：error 日志、插件加载失败、预设不可用、告警合并成问题，接口 /dsh-serve/issues，界面在 lib/client.js
  *   J guard    会话投影守卫：插件把投影状态写坏时当场纠正并点名（lib/projection-guard.js）
  * 除了 J，只读观察，不改 dsh 的任何行为；自身出错只写 stderr，不影响 dsh。J 站在主流程上，规矩见 README「会话投影守卫」。
  */
-import { appendFile, mkdir, readdir, unlink, readFile, writeFile } from 'node:fs/promises'
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, watch } from 'node:fs'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createReadStream, readFileSync, readdirSync, watch } from 'node:fs'
+import { createInterface } from 'node:readline'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { sgtDay, redact, clip, formatArgs, safeJson, lineDiff, cleanUrl, compileAlertRules, createAlertTracker, alertText } from './util.js'
 import { installGuard } from './projection-guard.js'
 import { createIssueBoard } from './issues.js'
+import { createWriter } from './writer.js'
+import { createAppLog, tidy } from './app-log.js'
 
 export const name = 'dsh-serve-ops-log'
 export const ISSUES_PATH = '/dsh-serve/issues'
@@ -41,20 +45,30 @@ export function apply(ctx, config = {}) {
   const pod = hostname()
   let disposed = false
 
-  // ---------- 写盘：串行追加，出错只写 stderr ----------
   // ---------- K 平台问题：error 日志、插件加载失败、预设不可用、告警，合并成一条条问题给工作台的显示框（lib/issues.js、lib/client.js） ----------
   const bootTs = Date.now()
   const issueRetainMs = Number(config.issueRetainHours ?? 48) * 3600_000
   const board = createIssueBoard({ retainMs: issueRetainMs })
-  let tail = mkdir(dir, { recursive: true }).catch(e => console.error('ops-log: mkdir', e.message))
+  // ---------- 写盘：攒批异步写，出错只写 stderr（lib/writer.js） ----------
+  const MB = 1048576
+  const num = (v, d) => (Number.isFinite(Number(v ?? d)) ? Number(v ?? d) : d)
+  const notice = (event, fields) => { if (event === 'pruned') rec('boot', 'pruned', fields); else rec('logs', event, fields) }
+  const opsFile = createWriter({ dir, prefix: 'ops', retentionDays, maxQueueBytes: num(config.maxQueueMB, 8) * MB, maxTotalBytes: num(config.maxTotalMB, 10240) * MB, notice })
+  // 队列满时先丢的：量大、单条不要紧的
+  const isLow = (source, event) => source === 'request' || (source === 'log' && event === 'info')
   function rec(source, event, fields = {}, ts = Date.now()) {
     const record = { ts: new Date(ts).toISOString(), source, event, pod, ...fields }
     try { board.add(record, ts < bootTs) } catch (e) { console.error('ops-log: issue board', e?.message) }
-    const line = JSON.stringify(record)
-    const file = join(dir, 'ops-' + sgtDay(ts) + '.jsonl')
-    tail = tail.then(() => appendFile(file, line + '\n', { mode: 0o640 })).catch(e => console.error('ops-log: write', e.message))
-    return tail
+    let line = JSON.stringify(record)
+    // 整条 64 KB：超了只留短字段，说明原来多大、去掉了哪些
+    if (line.length > 21_000 && Buffer.byteLength(line) > 65536) {
+      const long = Object.keys(record).filter((k) => JSON.stringify(record[k])?.length > 2000)
+      line = JSON.stringify({ ...Object.fromEntries(Object.entries(record).filter(([k]) => !long.includes(k))), truncated: true, size: Buffer.byteLength(line), omitted: long })
+    }
+    opsFile.write(line, { ts, low: isLow(source, event) })
   }
+  /** 对象 → 打过码、合法的小对象。不要用 JSON.parse(safeJson(…))：safeJson 截断后不是合法 JSON，整条记录会丢 */
+  const detailOf = (v) => tidy(v, { left: 1000, items: 200 }) ?? null
   const safe = (fn) => (...a) => { try { return fn(...a) } catch (e) { console.error('ops-log:', e?.message) } }
 
   // ---------- 小工具 ----------
@@ -168,9 +182,9 @@ export function apply(ctx, config = {}) {
   }))
 
   // ---------- C 插件管理 ----------
-  ctx.on('plugin-manager/operation', safe((op) => { rec('plugin', 'operation', { detail: JSON.parse(safeJson(op, 4096)) }) }))
-  ctx.on('plugin-manager/install-state', safe((s) => { rec('plugin', 'install-state', { detail: JSON.parse(safeJson(s, 2048)) }) }))
-  ctx.on('plugin-manager/update-state', safe((s) => { rec('plugin', 'update-state', { detail: JSON.parse(safeJson(s, 2048)) }) }))
+  ctx.on('plugin-manager/operation', safe((op) => { rec('plugin', 'operation', { detail: detailOf(op) }) }))
+  ctx.on('plugin-manager/install-state', safe((s) => { rec('plugin', 'install-state', { detail: detailOf(s) }) }))
+  ctx.on('plugin-manager/update-state', safe((s) => { rec('plugin', 'update-state', { detail: detailOf(s) }) }))
   ctx.on('plugin-manager/install-log', safe((l) => {
     rec('plugin', 'install-log', { requestId: l?.requestId, stream: l?.stream, exitCode: l?.exitCode,
       argv: l?.argv && safeJson(l.argv, 1024), text: clip(redact(String(l?.text ?? '')), 8192) })
@@ -182,7 +196,7 @@ export function apply(ctx, config = {}) {
   ctx.on('dsh-serve/plugin-pack', safe((r) => {
     if (!r || typeof r !== 'object') return
     const { ts: _ts, event, by, instance: _instance, ...detail } = r
-    rec('plugin-pack', String(event ?? 'unknown'), { user: by ?? null, ...JSON.parse(safeJson(detail, 4096)) })
+    rec('plugin-pack', String(event ?? 'unknown'), { user: by ?? null, ...detailOf(detail) })
   }))
 
   // ---------- D 配置保存 ----------
@@ -233,8 +247,7 @@ export function apply(ctx, config = {}) {
     if (now !== undefined && !HASH_ONLY.has(f)) await writeFile(join(snapDir, f), now, { mode: 0o600 }).catch(() => {})
   }
   // 和上次保存的快照比：dsh 没在跑（或本插件没装）期间被改过的也能记下
-  tail = tail.then(async () => {
-    await mkdir(snapDir, { recursive: true, mode: 0o700 })
+  mkdir(snapDir, { recursive: true, mode: 0o700 }).then(async () => {
     for (const f of WATCHED) {
       if (HASH_ONLY.has(f)) continue
       const cur = fileState.get(f)
@@ -316,14 +329,17 @@ export function apply(ctx, config = {}) {
     const days = new Set()
     for (let t = bootTs - issueRetainMs; t <= bootTs + 86400_000; t += 86400_000) days.add(sgtDay(Math.min(t, bootTs)))
     for (const day of [...days].sort()) {
-      let text
-      try { text = await readFile(join(dir, 'ops-' + day + '.jsonl'), 'utf8') } catch { continue }
-      for (const line of text.split('\n')) {
-        if (!WANTED.some((w) => line.includes(w))) continue
-        let r
-        try { r = JSON.parse(line) } catch { continue }
-        const ts = Date.parse(r.ts)
-        if (ts < bootTs && ts >= bootTs - issueRetainMs) board.add(r, true)
+      // 逐行流式读：业务日志一天可以很大，不能整个读进内存
+      for (const [file, wanted] of [['ops', WANTED], ['app', ['"level":"error"']]]) {
+        try {
+          for await (const line of createInterface({ input: createReadStream(join(dir, file + '-' + day + '.jsonl'), 'utf8'), crlfDelay: Infinity })) {
+            if (!wanted.some((w) => line.includes(w))) continue
+            let r
+            try { r = JSON.parse(line) } catch { continue }
+            const ts = Date.parse(r.ts)
+            if (ts < bootTs && ts >= bootTs - issueRetainMs) board.add(r, true)
+          }
+        } catch (e) { if (e?.code !== 'ENOENT') console.error('ops-log: issue rebuild', file, e?.message) }
       }
     }
   })().catch((e) => console.error('ops-log: issue rebuild', e?.message))
@@ -341,26 +357,57 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  // ---------- 保留期清理 ----------
-  const prune = safe(async () => {
-    const cutoff = sgtDay(Date.now() - retentionDays * 86400_000)
-    for (const f of await readdir(dir).catch(() => [])) {
-      const m = /^ops-(\d{8})\.jsonl$/.exec(f)
-      if (m && m[1] < cutoff) { await unlink(join(dir, f)).catch(() => {}); rec('boot', 'pruned', { file: f }) }
-    }
+  // ---------- L 业务日志：业务插件用 ctx.get('dshServeLog') 记自己的日志 ----------
+  const app = config.appLog ?? {}
+  const appFile = createWriter({
+    dir, prefix: 'app', flushMs: num(app.flushMs, 1000), maxQueueBytes: num(app.maxQueueMB, 8) * MB, retentionDays: num(app.retentionDays, 60),
+    softDayBytes: num(app.maxDayMB, 1024) * MB, hardDayBytes: num(app.maxDayMB, 1024) * 1.2 * MB, maxTotalBytes: num(app.maxTotalMB, 10240) * MB, notice,
   })
+  // 每个会话正在回答第几轮
+  const turns = new Map()
+  ctx.on('session/event', safe((session, ev) => {
+    if (ev?.type === 'turn/start') turns.set(String(session?.id), ev.data?.turn ?? null)
+    else if (ev?.type === 'turn/end') turns.delete(String(session?.id))
+  }))
+  ctx.on('session/disposed', safe((session) => { turns.delete(String(session?.id)) }))
+  const userDir = /[\\/]users[\\/]([^\\/]+)/
+  function lookup(sid) {
+    let user
+    try { user = ctx.get('dshServeTurnUser')?.getUser(sid) } catch { /* 没装 client-api */ }
+    if (!user) { try { user = userDir.exec(ctx.get('sessions')?.get(sid)?.header?.cwd ?? '')?.[1] } catch { /* 会话不在内存里 */ } }
+    return { turn: turns.get(sid) ?? null, user: user ?? null }
+  }
+  const appLog = createAppLog({
+    level: app.level, levels: app.levels, pod, lookup, maxLineBytes: num(app.maxLineKB, 10) * 1024, perSecond: num(app.perSecond, 50), burst: num(app.burst, 500),
+    emit(record, line) {
+      if (record.level === 'error') { try { board.add(record) } catch (e) { console.error('ops-log: issue board', e?.message) } }
+      appFile.write(line, { ts: record.t, low: record.level === 'info' || record.level === 'debug', urgent: record.level === 'error' })
+    },
+  })
+  ctx.provide('dshServeLog', appLog.service)
+  // 丢了多少要留下记录，不能悄悄丢
   ctx.effect(() => {
-    const t0 = setTimeout(prune, 60000), t = setInterval(prune, 86400_000)
+    const t = setInterval(safe(() => {
+      for (const [file, w] of [['ops', opsFile], ['app', appFile]]) {
+        const d = { ...w.takeDropped(), ...(file === 'app' ? { rate: appLog.takeLimited() } : {}) }
+        if (Object.values(d).some(Boolean)) rec('logs', 'dropped', { file, ...d })
+      }
+    }), 60000)
+    t.unref?.()
+    return () => clearInterval(t)
+  }, 'ops-log: dropped report')
+
+  // ---------- 保留期清理 ----------
+  const prune = () => { opsFile.prune().then(() => appFile.prune()).catch((e) => console.error('ops-log: prune', e?.message)) }
+  ctx.effect(() => {
+    const t0 = setTimeout(prune, 60000), t = setInterval(prune, 3600_000)
     return () => { clearTimeout(t0); clearInterval(t) }
   }, 'ops-log: prune')
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     disposed = true
-    // 停止记录同步写：进程马上要退出，排在异步队列里的写入来不及落盘就丢了
-    const ts = Date.now()
-    try {
-      mkdirSync(dir, { recursive: true })
-      appendFileSync(join(dir, 'ops-' + sgtDay(ts) + '.jsonl'), JSON.stringify({ ts: new Date(ts).toISOString(), source: 'boot', event: 'stop', pod, uptimeSec: Math.round(process.uptime()) }) + '\n', { mode: 0o640 })
-    } catch (e) { console.error('ops-log: stop record', e?.message) }
+    rec('boot', 'stop', { uptimeSec: Math.round(process.uptime()) })
+    // close 先把排队的同步写完（进程马上要退出，异步的来不及落盘），再等正在写的那一批
+    await Promise.all([opsFile.close(), appFile.close()])
   }, 'ops-log: stop record')
 }

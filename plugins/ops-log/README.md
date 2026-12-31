@@ -1,6 +1,6 @@
-# dsh 运维日志插件 ops-log
+# dsh 运维日志和业务日志插件 ops-log
 
-把 dsh 容器的**运维日志**写到数据目录（NAS 上，重建 Pod 不丢）。运维日志回答「服务出了什么事、谁在什么时候做了什么」，区别于会话日志（聊了什么）。除了会话投影守卫（见下文），插件只读观察，不改 dsh 的行为；它自己出错只写 stderr（`kubectl logs` 能看到 `ops-log:` 开头的行），不影响 dsh。
+把 dsh 容器的**运维日志**写到数据目录（NAS 上，重建 Pod 不丢）。运维日志回答「服务出了什么事、谁在什么时候做了什么」，区别于会话日志（聊了什么）。0.5.0 起还给业务插件提供写日志的接口，见「业务日志」。除了会话投影守卫（见下文），插件只读观察，不改 dsh 的行为；它自己出错只写 stderr（`kubectl logs` 能看到 `ops-log:` 开头的行），不影响 dsh。
 
 | 文件 | 说明 |
 | --- | --- |
@@ -8,14 +8,16 @@
 | `lib/util.js` | 打码、按行比较、日期等纯函数；告警规则和计数（`DEFAULT_ALERT_RULES`、`createAlertTracker`） |
 | `lib/projection-guard.js` | 会话投影守卫（0.3.0 起，见下文）。**站在主流程上**，改它有专门的规矩 |
 | `lib/issues.js`、`lib/client.js` | 「平台问题」显示框（0.4.0 起，见下文）：把记录合并成问题的纯函数；工作台里的界面（手写、不经构建） |
+| `lib/writer.js` | 写盘模块（0.5.0 起）：攒批异步写、内存和磁盘上限、清理。运维日志和业务日志共用 |
+| `lib/app-log.js`、`lib/index.d.ts` | 业务日志接口：级别、限流、截断、打码；类型声明 |
 | `tests/` | `node --test plugins/ops-log/tests/`，改 `lib/` 后、装进容器前跑 |
 | `cordis.patch.yml` | 默认配置：目录 `/data/dsh/logs`、保留 60 天、预设巡检每 60 秒 |
 
-配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）、`projectionGuard`（会话投影守卫，默认开，`false` 关掉）、`issueRetainHours` / `issuesPanel`（平台问题，见下文）。
+配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）、`projectionGuard`（会话投影守卫，默认开，`false` 关掉）、`issueRetainHours` / `issuesPanel`（平台问题，见下文）、`maxQueueMB`（运维日志的内存队列，默认 8）、`maxTotalMB`（运维日志文件总共多大，默认 10240，超过从最早的一天删）、`appLog`（业务日志，见下文）。
 
 ## 日志在哪、长什么样
 
-- `<dir>/ops-YYYYMMDD.jsonl`，每行一条 JSON；`ts` 是 UTC 时间。**文件按 UTC+8 的日期切分**（写在 `lib/util.js` 里，不随容器时区变）。口令类内容打码，单条截断 10 KB，超过保留天数的文件每天清理。
+- `<dir>/ops-YYYYMMDD.jsonl`，每行一条 JSON；`ts` 是 UTC 时间。**文件按 UTC+8 的日期切分**（写在 `lib/util.js` 里，不随容器时区变）。口令类内容打码，单段文本截断 10 KB、整条 64 KB（超了去掉长字段，标 `truncated` 和 `omitted`），超过保留天数或总量的文件每小时清理。0.5.0 起攒批异步写，最多晚约 1 秒落盘。
 - 共有字段：`ts`、`source`、`event`、`pod`（Pod 名，重启前后能区分）。
 - `<dir>/.snapshots/` 存 profile 文件的上一版，用来在下次启动时发现「dsh 没在跑时被改过」。
 
@@ -30,6 +32,7 @@
 | `preset` | `snapshot` / `broken` / `recovered` / `added` / `removed` / `poll-error` | 预设可用性变化，不可用时 `broken` 是 dsh 给的原因原文 |
 | `file` | `changed` / `created` / `deleted` | `file`、`why`（`watch` 运行中发现，`since-last-snapshot` 启动时发现）、`removed` / `added`（改动的行，已打码） |
 | `alert` | `raised` / `ongoing` / `webhook-error` / `rule-error` | 告警（0.2.0 起，见下文「告警」）：`rule`、`title`、`hint`（影响和处理办法）、`count`（这一条汇报的次数）、`total`（启动以来）、`subjects`（涉及几个会话或对象）、`since`、`sample`（一条日志原文） |
+| `logs` | `dropped` / `day-limit` | 日志自己丢了东西：`file`（`ops` / `app`）、`queue`（内存满）、`disk`（写不进去）、`day`（当天超量）、`rate`（插件刷屏被限流） |
 | `request` | `http` / `ws-open` / `ws-close` | `user`（登录代理的账号，校验过信任头）、`auth`（`proxy` / `bearer` / `cookie` / `none`）、`ip`、`method`、`path`、`status`、`ms` |
 
 **谁做的**：网页上的每个操作都是一个 `POST /api/<服务>/<方法>` 请求，带着 `user`。查某次改动是谁做的，就找同一时间附近、路径对得上的 `request` 记录。`kubectl exec` 进容器的操作不经过登录代理，只能查到 `file` / `plugin` / `boot` 记录，查不到人。
@@ -37,6 +40,60 @@
 **上传失败时 `request` 记录里仍是 HTTP 200**（错误在返回内容里），查上传问题要看附件目录有没有新文件。
 
 谁在用这些日志：`deploy/restart-dsh`（重启前看最近有没有人提问）、`deploy/acceptance/regression` 的 D02（插件失败、预设不可用）和 L01（日志里没有密钥）。
+
+## 业务日志（0.5.0 起）
+
+业务插件记自己的日志用服务 `dshServeLog`，写到 `<dir>/app-YYYYMMDD.jsonl`。类型在 `lib/index.d.ts`；接口只加不改。
+
+```js
+async execute(args, exec) {
+  const log = ctx.get('dshServeLog')?.logger('my-plugin', 'price').with({ sessionId: exec.agent.id })
+  const t0 = Date.now()
+  try {
+    const rows = await query(args)
+    log?.info('query.done', { ms: Date.now() - t0, rows: rows.length })
+    return rows
+  } catch (error) {
+    log?.error('query.failed', { ms: Date.now() - t0, error })
+    throw error
+  }
+}
+```
+
+- **用的时候现取**，不要存起来；**不要写进插件顶层的 `inject`**，否则没装本插件（或版本低于 0.5.0）时整个插件起不来。
+- **工具里一定传 `sessionId`**（`exec.agent.id`）：用户、第几轮靠它自动补，按会话查也靠它。
+- 事件名用固定的英文点分写法（`query.failed`），变化的内容放字段里，否则没法按事件筛选，「平台问题」里也合并不了。
+- 任何调用都不抛错、不返回 Promise、不等写盘。
+
+| 级别 | 什么时候用 |
+| --- | --- |
+| `error` | 这件事没做成，需要有人看。会进「平台问题」 |
+| `warn` | 做成了但不正常，或走了退路 |
+| `info` | 关键步骤的结果，每次工具调用一到三条 |
+| `debug` | 只在排查时需要的细节，默认不记 |
+
+**不要记**：对话全文、接口返回的整份业务数据、口令、个人信息。记编号、数量、耗时、状态码、错误原文。打码只认口令类的字段名和写法，拦不住业务数据。
+
+**一行的字段**：`ts` / `t`（时间，ISO 和毫秒）、`pod`、`level`、`plugin`、`module`、`event`、`sid`（会话号）、`turn`（第几轮，不在回答中为空）、`user`、`msg`、`err`（`name` / `message` / `code` / `stack` / `cause`）、`reqId`、`traceId`，其余的在 `data`。`user` 先取本轮网关用户，取不到按会话目录认，**只供查日志，不能用来鉴权**。
+
+**大小和性能**：先过滤级别和限流，再截断、打码、转成一行放进内存队列。满 1 秒、攒够 256 KB 或来了 error 时异步写一批，同一时间只有一批在写；停止时同步写完。典型的一条约 0.01 毫秒。
+
+| 配置（`appLog` 下） | 默认 | 说明 |
+| --- | --- | --- |
+| `level` / `levels` | `info` / 空 | 默认级别；按插件单独调，如 `{my-plugin: debug}` |
+| `maxLineKB` | 10 | 单条上限。字符串 1000 字符、堆栈 4 KB、对象 4 层、数组 20 项；仍超就去掉 `data`，保留关键字段，标 `truncated` 和原大小 |
+| `maxQueueMB` | 8 | 内存队列（含正在写的）。满了先丢 debug / info |
+| `maxDayMB` | 1024 | 每天，超过后只记 warn / error，超过 1.2 倍全部停记，次日恢复 |
+| `maxTotalMB` / `retentionDays` | 10240 / 60 | 总量和天数，先到先删最早的 |
+| `perSecond` / `burst` | 50 / 500 | 每个插件的限流；warn / error 单独计 |
+| `flushMs` | 1000 | 攒多久写一次 |
+
+改配置按要重启 dsh 算（能不能热生效**未验证**）。覆盖 `config` 是整个替换，`dir` 等原有的项要一起写上。
+
+```bash
+$K sh -c 'L=$DSH_HOME/logs; grep -h "\"sid\":\"<会话号>\"" $L/app-*.jsonl'              # 一个会话的业务日志
+$K sh -c 'L=$DSH_HOME/logs; grep -h "\"event\":\"chat\." $L/app-<日期>.jsonl | tail'      # 每次提问的收到和结局
+```
 
 ## 平台问题（0.4.0 起）
 
@@ -46,6 +103,7 @@
 
 | 类别 | 来自 | 说明 |
 | --- | --- | --- |
+| 业务报错 | 业务日志的 `error`（0.5.0 起） | 按「插件 + 模块 + 事件」合并成一条，原文里带最近一次的会话号 |
 | 报错日志 | `log` / `error` | dsh 和所有插件 error 级别的日志。会话投影守卫的报告也在这里 |
 | 插件加载失败 | `status` / `failed` | 恢复启用之前一直算「正在发生」 |
 | 入口预设不可用 | `preset` / `broken` 等 | 恢复可用之前一直算「正在发生」 |
@@ -57,7 +115,7 @@ warn 及以下级别的日志、请求记录**不收**：量太大（一天上�
 
 - 同一种问题合并成一条：类别、来源相同，正文去掉会话号、数字这些会变的部分之后相同。只累加次数，更新最近时间和原文。
 - 最后一次出现之后过了 `issueRetainHours`（默认 48）小时自动消失；插件加载失败、预设不可用在恢复之前不消失。没有「已处理」按钮。记录本身仍在运维日志里。
-- 重启后还在：启动时从保留期内的运维日志重建，次数不丢也不重复算。上一次进程留下的「正在发生」不带过来，新进程会自己重新报。
+- 重启后还在：启动时从保留期内的运维日志和业务日志重建，次数不丢也不重复算。上一次进程留下的「正在发生」不带过来，新进程会自己重新报。
 - 最多留 200 条，超了丢掉最久没出现的。
 
 **接口**：`GET /dsh-serve/issues`（要登录，没登录 401）返回 `{now, pod, retainHours, total, active, items}`，每条 `{id, kind, kindLabel, origin, title, hint, first, last, count, sample, active}`。界面每 60 秒取一次，也可以点「刷新」。

@@ -106,6 +106,22 @@ blocking 返回与 `/v1/messages` 的每条消息（`events` 每项与流式帧�
 实现：`src/protocol.ts` 的 `ComponentSplitter` 把模型的逐字输出切成「正文 / 组件」，正文立即下发，只扣住末尾可能是半个开标签的几个字符；
 组件等到闭合标签再整个交出。设计说明见仓库 `docs/DSH-Serve.md`「组件事件」。
 
+## 收发记录（0.16.0 起）
+
+每次提问记一条「收到」和一条结局，用来判断回答没有正确返回时问题在 dsh 里还是它前面。写进业务日志（`ops-log` 0.5.0 起的 `dshServeLog`，`logs/app-*.jsonl`，插件 `client-api`、模块 `chat`）；没装它时不记，接口行为不变。
+
+| 事件 | 什么时候 | 主要字段 |
+| --- | --- | --- |
+| `chat.received` | key 核对通过、读完请求体 | `user`、`reqId`、`traceId`，提问字数、附件数；续聊带会话号 |
+| `chat.rejected`（warn） | 参数不对、会话不存在、正忙、超过并发上限等 | `status`、`code`。请求体读不出来的没有「收到」，只有这一条 |
+| `chat.finished` | 响应发完或断开 | 会话号、`messageId`、`outcome`、`ms`、`chars`（正文字数）、`components`（组件数） |
+
+`outcome`：`completed`；`error`（`partial: true` 表示已经答了一部分，这时接口按正常结束返回）；`disconnected`（对方先断开，`disconnectedMs` 是多久后断的）；`stopped`（用户点了停止）；`interrupted`（没人点停止却被取消：服务在停，或工作台那边打断的）。`completed` 但正文和组件都没有的带 `empty: true`，级别是 warn。
+
+- 每个请求只有一条结局；有「收到」没有结局，说明还在回答、卡住了，或进程被强杀。
+- `traceId` 取自请求头 `X-Trace-Id`，只收 64 位以内的字母、数字、连字符。
+- 不记提问和回答的正文。`completed` 只说明 dsh 已经发出，不说明客户端收到了。
+
 ## 业务插件取当前用户（0.10.0 起）
 
 工具要按当前登录用户查数、办事时，从服务 `dshServeTurnUser` 取，不要写死账号，也不要让模型把用户 id 填进工具参数：
