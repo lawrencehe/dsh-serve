@@ -25,7 +25,7 @@ const readPkg = (dir) => { try { return JSON.parse(readFileSync(join(dir, 'packa
 /**
  * 一个插件要带走的依赖。
  *   copies    要拷进 <插件>/node_modules/ 的包：[{name, version, from}]。只列现在装在共用位置的；已经在插件自己目录里的本来就跟着走
- *   peers     插件（和它的依赖）声明的 peer，不带走，目标环境里要有
+ *   peers     插件（和它的依赖）声明的必需 peer，不带走，目标环境里要有；标了可选的不列
  *   requires  依赖里出现的别的插件（others 里的），不带走，目标环境里要有
  *   missing   该有而没装上的依赖
  */
@@ -45,7 +45,7 @@ export function closureOf(pluginDir, webDir, others = new Set()) {
     seen.add(dir)
     const pkg = readPkg(dir)
     if (!pkg) continue
-    for (const n of Object.keys(pkg.peerDependencies ?? {})) if (!hostProvided(n)) peers.add(n)
+    for (const n of Object.keys(pkg.peerDependencies ?? {})) if (!hostProvided(n) && !pkg.peerDependenciesMeta?.[n]?.optional) peers.add(n)
     const deps = [...Object.keys(pkg.dependencies ?? {}).map((n) => [n, true]), ...Object.keys(pkg.optionalDependencies ?? {}).map((n) => [n, false])]
     for (const [n, required] of deps) {
       if (hostProvided(n)) continue

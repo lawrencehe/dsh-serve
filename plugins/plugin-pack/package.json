@@ -1,6 +1,6 @@
 {
   "name": "@dsh-serve/dsh-plugin-plugin-pack",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "DSH 插件：插件离线包——在能联网的环境把装好的插件目录打成包下载，在不能联网的环境上传后换上（部署用，不含业务能力）",
   "type": "module",
   "main": "lib/index.js",

@@ -35,6 +35,15 @@ test('装在共用位置的依赖和它的依赖都带走，带上版本', () =>
   t.done()
 })
 
+test('可选的 peer（peerDependenciesMeta 里标了 optional）没有也能用，不要求目标环境有；必需的照样列出', () => {
+  const t = tree({
+    ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { db: '*' }, peerDependencies: { must: '*' } }),
+    'node_modules/db/package.json': pkg('db', '8.0.0', { peerDependencies: { 'db-native': '*', 'db-core': '*' }, peerDependenciesMeta: { 'db-native': { optional: true }, 'db-core': { optional: false } } }),
+  })
+  assert.deepEqual(closureOf(t.nm(P), t.web).peers.sort(), ['db-core', 'must'])
+  t.done()
+})
+
 test('已经在插件自己目录里的依赖不重复带；它再往外要的仍然带', () => {
   const t = tree({
     ['node_modules/' + P + '/package.json']: pkg(P, '1.0.0', { dependencies: { lib: '^2' } }),
