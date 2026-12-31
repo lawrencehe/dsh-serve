@@ -22,6 +22,7 @@
 - 鉴权：`Authorization: Bearer <key>`，key 的值等于凭据 `DSH_SERVE_CLIENT_API_KEY`（网关的 `DIFY_API_KEY` 配成同一个值）。路由用 dsh 的 `auth: 'anonymous'`，不走 dsh 自己的登录。
 - 会话归属：按网关注入的 `user` 隔离，别人的会话一律按「不存在」返回 404。每个用户另有自己的工作区，见下文「用户工作区与会话文件」。
 - 网关注入的 `inputs` 里 `contextKeys` 列出的字段（`scene`、`channel`、`user_id`、`role_id`、`reference_time` 等），拼成一段「请求上下文」放在会话第一条消息前给模型看。
+- `turnKeys` 列出的字段（默认 `interaction`）**每一轮**都放进这段「请求上下文」，见下文「每轮字段」。
 - 错误体与 Dify 相同：`{code, message, status}`。
 
 ## 安装
@@ -105,6 +106,24 @@ blocking 返回与 `/v1/messages` 的每条消息（`events` 每项与流式帧�
 
 实现：`src/protocol.ts` 的 `ComponentSplitter` 把模型的逐字输出切成「正文 / 组件」，正文立即下发，只扣住末尾可能是半个开标签的几个字符；
 组件等到闭合标签再整个交出。设计说明见仓库 `docs/DSH-Serve.md`「组件事件」。
+
+## 每轮字段（0.17.0 起）
+
+有些字段每次提问都可能不同，只在首条消息里给一次不够，如用户在组件（选项、表单、上传）上的操作数据 `interaction`。配置 `turnKeys` 列出它们的名字，每一轮都交给模型：
+
+```text
+[请求上下文]
+interaction: {"target":{"componentId":"card-1"},"action":"select","payload":{…}}
+[/请求上下文]
+
+用户的提问
+```
+
+- **客户端加了新字段，把名字加进 `turnKeys` 就行，不用改代码**。首条消息给一次就够的（渠道、语种等）仍放 `contextKeys`。
+- 放在 `inputs` 里或请求体顶层都行；两处都有时用 `inputs` 的，客户端不能用顶层字段盖掉网关注入的值。`null`、空文字和没传一样，不会出现这一段。
+- 原样转交、不截断，单个字段超过 64K 字符返回 `400 invalid_param`。**内容的格式不检查**，由业务约定。`user_id` 这类身份字段不要放：这只是给模型看的文字，身份用 `getUser` 取。
+- 历史消息里的 `query` 仍是用户的原话，不含这一段。
+- 请求体顶层有没处理的字段时，日志里告警「请求里的字段 … 没有处理」，每个字段名在一次运行里只记一次。联调时客户端说传了、模型说没收到，先搜它。`inputs` 里没列出的字段不告警。
 
 ## 收发记录（0.16.0 起）
 
@@ -209,6 +228,7 @@ debugParams:
 | `registerUserWorkspaces` | `true` | 把用户目录登记成 dsh 工作区；profile 没有工作区注册表时自动跳过 |
 | `agentPreset` | 空 | 页面可改。新会话挂的 preset；留空或 profile 没有 preset 注册表时不挂 |
 | `contextKeys` | `scene`、`channel`、`user_id`、`role_id`、`reference_time`、`language` | 页面可改。拼进首条消息的 inputs 字段 |
+| `turnKeys` | `interaction` | 页面可改。每一轮都给模型看的请求字段，见「每轮字段」 |
 | `componentEventAliases` | `[]` | 页面可改。除 `dsh-serve/component` 外，还当作组件事件接收的事件名 |
 | `configPage` | `{route: /client-config, admins: []}` | 配置页的路径（留空则没有这个页面）；`admins` 是能改的工作台账号，留空则登录了的都能改 |
 | `pingIntervalMs` | `10000` | 流式响应保活间隔 |
@@ -222,7 +242,7 @@ debugParams:
 
 ## 客户端接入配置页（0.15.0 起）
 
-工作台「平台页面」→「客户端接入配置」（`/client-config/`）。能改预设模式、组件事件名、传给模型的上下文字段；保存后对下一次提问生效，不用重启，正在进行的回答不受影响。
+工作台「平台页面」→「客户端接入配置」（`/client-config/`）。能改预设模式、组件事件名、传给模型的上下文字段、每轮都传给模型的字段；保存后对下一次提问生效，不用重启，正在进行的回答不受影响。
 
 - **和工作台「设置」里的默认预设互不影响**：那里管工作台自己新建的会话，这里管从客户端接口进来的会话。
 - **存在哪**：经 dsh 自带的设置服务写进 profile 的 `cordis.patch.yml`，和手工改的是同一份，没在页面上的配置原样保留。文件里的注释可能不保留。

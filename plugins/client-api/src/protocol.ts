@@ -239,16 +239,49 @@ export function messageItem(c: ConversationRecord, m: MessageRecord, legacy = fa
 /**
  * 网关注入的可信上下文拼成一段说明，放在会话第一条消息前面给模型看。
  * 只取 keys 里列出的字段；非字符串值转 JSON；每个值截断到 maxValueChars，防止大字段塞爆上下文。
+ * turnFields（pickTurnFields 的结果）每一轮都放，不截断；和 keys 重名时只放一次。
+ * 业务插件会按这段的开头和结尾把它从用户原话里去掉，所以每轮字段也放在同一段里，不另起格式。
  */
-export function contextBlock(inputs: Record<string, unknown> | undefined, keys: readonly string[], maxValueChars = 500): string {
+export function contextBlock(inputs: Record<string, unknown> | undefined, keys: readonly string[], maxValueChars = 500, turnFields: Record<string, unknown> = {}): string {
   const lines: string[] = []
   for (const k of keys) {
+    if (Object.hasOwn(turnFields, k)) continue
     const v = inputs?.[k]
     if (v === undefined || v === null || v === '') continue
     const text = typeof v === 'string' ? v : JSON.stringify(v)
     lines.push(k + ': ' + text.slice(0, maxValueChars))
   }
+  for (const [k, v] of Object.entries(turnFields)) lines.push(k + ': ' + turnFieldText(v))
   return lines.length ? '[请求上下文]\n' + lines.join('\n') + '\n[/请求上下文]\n\n' : ''
+}
+
+/** 对话请求体里由本插件自己处理的顶层字段 */
+const REQUEST_FIELDS = new Set(['query', 'user', 'conversation_id', 'files', 'inputs', 'response_mode', 'auto_generate_name'])
+/** 每轮字段单个值的上限。只拒绝、不截断：截断的 JSON 会让模型按残缺的数据办事 */
+export const MAX_TURN_FIELD_CHARS = 64 * 1024
+
+/** 写成一行：带换行的文字转成 JSON，免得一个值冒充成别的字段或提前结束这段上下文 */
+const turnFieldText = (v: unknown): string => typeof v === 'string' && !/[\r\n]/.test(v) ? v : JSON.stringify(v)
+
+/**
+ * 取出每一轮都要给模型的字段。先看 inputs、再看请求体顶层：网关注入的值在 inputs 里，客户端不能用同名的顶层字段盖掉它。
+ * null、空文字等于没传。内容的格式由业务约定，这里不检查；tooLong 是超过上限的字段名。
+ */
+export function pickTurnFields(body: Record<string, unknown>, inputs: Record<string, unknown>, keys: readonly string[]): { fields: Record<string, unknown>; tooLong?: string } {
+  const fields: Record<string, unknown> = {}
+  for (const k of keys) {
+    if (REQUEST_FIELDS.has(k)) continue
+    const v = (Object.hasOwn(inputs, k) ? inputs[k] : undefined) ?? (Object.hasOwn(body, k) ? body[k] : undefined)
+    if (v === undefined || v === null || v === '') continue
+    if (turnFieldText(v).length > MAX_TURN_FIELD_CHARS) return { fields, tooLong: k }
+    fields[k] = v
+  }
+  return { fields }
+}
+
+/** 请求体顶层里没人处理、会被丢掉的字段名（值为 null 的不算） */
+export function ignoredFields(body: Record<string, unknown>, turnKeys: readonly string[]): string[] {
+  return Object.keys(body).filter(k => body[k] !== null && !REQUEST_FIELDS.has(k) && !turnKeys.includes(k))
 }
 
 /** 会话名：Dify 默认取首问开头；这里取前 maxChars 个字符 */

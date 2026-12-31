@@ -34,7 +34,7 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import z from '@deepseek-ai/schemastery';
-import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componentText, contextBlock, conversationItem, conversationName, emittedComponent, errorBody, messageItem, partsToEvents, refs, SSE_PING, sseFrame, usageMetadata, userHeaderMatches, } from "./protocol.js";
+import { bearerMatches, clampLimit, COMPONENT_EVENT, ComponentSplitter, componentText, contextBlock, conversationItem, conversationName, ignoredFields, emittedComponent, errorBody, messageItem, partsToEvents, pickTurnFields, refs, SSE_PING, sseFrame, usageMetadata, userHeaderMatches, } from "./protocol.js";
 import { BadFile, messageFileItem, receiveUpload, Slots, uploadItem } from "./files.js";
 import { PgConversationStore, pgFromEnv } from "./pg-store.js";
 import { ConversationStore, userKey } from "./store.js";
@@ -49,6 +49,8 @@ export const name = 'dsh-serve-client-api';
 /** agentPresets、credentials、sessions、workspaceRegistry 都是可选的：没有就退回（不挂 preset / 读环境变量 / 不显式 flush / 不登记工作区） */
 export const inject = ['webServer', 'agents', 'agentDefaultModel'];
 export const DEFAULT_CONTEXT_KEYS = ['scene', 'channel', 'user_id', 'role_id', 'reference_time', 'language'];
+/** interaction：用户在组件（选项、表单、上传）上的操作数据 */
+export const DEFAULT_TURN_KEYS = ['interaction'];
 export const Config = z.object({
     apiKeyEnv: z.string().role('credential-ref').default('DSH_SERVE_CLIENT_API_KEY')
         .description('接口 key 的凭据名：网关的 DIFY_API_KEY 要等于它的值。没配时所有请求返回 401'),
@@ -62,6 +64,7 @@ export const Config = z.object({
     componentEventAliases: z.array(z.string()).default([]).volatile()
         .description('除 dsh-serve/component 外，还当作组件事件接收的 cordis 事件名（业务插件沿用旧事件名时填）'),
     contextKeys: z.array(z.string()).default(DEFAULT_CONTEXT_KEYS).volatile().description('网关注入的 inputs 里，拼进首条消息给模型看的字段'),
+    turnKeys: z.array(z.string()).default(DEFAULT_TURN_KEYS).volatile().description('每一轮都给模型看的请求字段，inputs 里或请求体顶层的都行'),
     pingIntervalMs: z.natural().default(10000).description('流式响应的保活间隔'),
     maxBodyBytes: z.natural().default(4 * 1024 * 1024).description('请求体上限'),
     legacyComponentChannels: z.array(z.string()).default([])
@@ -221,7 +224,7 @@ export function apply(ctx, config) {
         : undefined;
     installConfigPage(ctx, {
         route: config.configPage.route, admins: config.configPage.admins, historyFile: join(dataDir, 'config-history.jsonl'),
-        current: () => ({ agentPreset: config.agentPreset.get(), componentEventAliases: config.componentEventAliases.get(), contextKeys: config.contextKeys.get() }),
+        current: () => ({ agentPreset: config.agentPreset.get(), componentEventAliases: config.componentEventAliases.get(), contextKeys: config.contextKeys.get(), turnKeys: config.turnKeys.get() }),
     });
     ctx.provide('dshServeTurnUser', {
         getUser(sessionId) {
@@ -478,6 +481,16 @@ export function apply(ctx, config) {
         }
         return { answer, error, ...(reason ? { reason } : {}) };
     }
+    /** 客户端加了字段、这里没配时，字段会悄悄丢掉。每个名字只提醒一次；名字是客户端给的，限制个数和长度，不记内容 */
+    const ignoredSeen = new Set();
+    function warnIgnored(names) {
+        for (const name of names) {
+            if (ignoredSeen.has(name) || ignoredSeen.size >= 50)
+                continue;
+            ignoredSeen.add(name);
+            ctx.logger.warn('client-api: 请求里的字段 %s 没有处理，模型和业务插件都看不到；要传给模型就加进配置 turnKeys', JSON.stringify(name.slice(0, 64)));
+        }
+    }
     async function chatMessages(res, body, chatLog) {
         const reject = (status, code, message) => { chatLog.rejected(status, code); sendError(res, status, code, message); };
         const query = str(body.query).trim();
@@ -487,6 +500,11 @@ export function apply(ctx, config) {
             return reject(400, 'invalid_param', 'query is required');
         if (!user)
             return reject(400, 'invalid_param', 'user is required');
+        const turnKeys = config.turnKeys.get();
+        warnIgnored(ignoredFields(body, turnKeys));
+        const { fields: turnFields, tooLong } = pickTurnFields(body, inputs, turnKeys);
+        if (tooLong)
+            return reject(400, 'invalid_param', tooLong + ' is too long');
         await store.loadUser(user);
         let conversationId = str(body.conversation_id);
         const isNew = !conversationId;
@@ -533,7 +551,7 @@ export function apply(ctx, config) {
                 res.on('close', () => { closed = true; });
                 ping = setInterval(() => write(SSE_PING), config.pingIntervalMs);
             }
-            const text = (isNew ? contextBlock(inputs, config.contextKeys.get()) : '') + query;
+            const text = contextBlock(inputs, isNew ? config.contextKeys.get() : [], undefined, turnFields) + query;
             const legacy = isLegacy(inputs);
             const splitter = new ComponentSplitter();
             const parts = [];

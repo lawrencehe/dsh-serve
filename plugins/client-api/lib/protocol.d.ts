@@ -112,8 +112,22 @@ export declare function messageItem(c: ConversationRecord, m: MessageRecord, leg
 /**
  * 网关注入的可信上下文拼成一段说明，放在会话第一条消息前面给模型看。
  * 只取 keys 里列出的字段；非字符串值转 JSON；每个值截断到 maxValueChars，防止大字段塞爆上下文。
+ * turnFields（pickTurnFields 的结果）每一轮都放，不截断；和 keys 重名时只放一次。
+ * 业务插件会按这段的开头和结尾把它从用户原话里去掉，所以每轮字段也放在同一段里，不另起格式。
  */
-export declare function contextBlock(inputs: Record<string, unknown> | undefined, keys: readonly string[], maxValueChars?: number): string;
+export declare function contextBlock(inputs: Record<string, unknown> | undefined, keys: readonly string[], maxValueChars?: number, turnFields?: Record<string, unknown>): string;
+/** 每轮字段单个值的上限。只拒绝、不截断：截断的 JSON 会让模型按残缺的数据办事 */
+export declare const MAX_TURN_FIELD_CHARS: number;
+/**
+ * 取出每一轮都要给模型的字段。先看 inputs、再看请求体顶层：网关注入的值在 inputs 里，客户端不能用同名的顶层字段盖掉它。
+ * null、空文字等于没传。内容的格式由业务约定，这里不检查；tooLong 是超过上限的字段名。
+ */
+export declare function pickTurnFields(body: Record<string, unknown>, inputs: Record<string, unknown>, keys: readonly string[]): {
+    fields: Record<string, unknown>;
+    tooLong?: string;
+};
+/** 请求体顶层里没人处理、会被丢掉的字段名（值为 null 的不算） */
+export declare function ignoredFields(body: Record<string, unknown>, turnKeys: readonly string[]): string[];
 /** 会话名：Dify 默认取首问开头；这里取前 maxChars 个字符 */
 export declare function conversationName(query: string, maxChars?: number): string;
 /** 从 Authorization 头取 Bearer key，与期望值做常量时间比较 */
