@@ -114,6 +114,21 @@ try {
   check('继续发生时不逐条刷屏：只报一次，过了间隔再报一条带次数和涉及会话数的', alerts().filter((r) => r.event === 'raised').length === before && before === 1 && ongoing?.count >= 1 && ongoing.total > ongoing.count && ongoing.subjects >= 2,
     JSON.stringify({ raised: before, ongoing }).slice(0, 260))
 
+  section('3d 平台问题：报错日志、告警合并成一条条问题，工作台里看得到')
+  const issues = async (headers = proxied2) => { const r = await fetch(env.base + '/dsh-serve/issues', { headers }); return { status: r.status, body: await r.json().catch(() => ({})) } }
+  check('没登录看不到问题清单', (await issues({})).status === 401 && (await issues({ 'x-dsh-serve-user': 'mallory' })).status === 401)
+  const board = await issues()
+  const byKind = (kind, re) => (board.body.items ?? []).find((i) => i.kind === kind && re.test(i.title + ' ' + i.origin))
+  const guardIssue = byKind('error', /e2e\.badProjection/), alertIssue = byKind('alert', /projection-cache-stale/)
+  check('登录后能看到：3b 里守卫报的 error 是一条问题，带来源、次数、最早和最近时间、原文', board.status === 200 && guardIssue?.count === 1 && guardIssue.origin === 'dsh-serve-ops-log' && !!guardIssue.first && !!guardIssue.last && /note/.test(guardIssue.sample),
+    board.status + ' ' + JSON.stringify(guardIssue ?? board.body).slice(0, 260))
+  check('3c 里的告警是另一条问题：几次汇报合并成一条，次数累加，带影响和处理办法', alertIssue?.count >= 2 && /会话列表里消失/.test(alertIssue.hint ?? '') && (board.body.items ?? []).filter((i) => i.kind === 'alert').length === 1,
+    JSON.stringify({ count: alertIssue?.count, alerts: (board.body.items ?? []).filter((i) => i.kind === 'alert').length }))
+  check('清单里说明保留多久，没有把告警级别以下的日志和请求收进来', board.body.retainHours === 48 && (board.body.items ?? []).every((i) => ['error', 'alert', 'plugin', 'preset'].includes(i.kind)) && board.body.total === board.body.items.length,
+    JSON.stringify((board.body.items ?? []).map((i) => i.kind + ':' + i.origin)).slice(0, 240))
+  check('问题清单里没有密钥', !JSON.stringify(board.body).includes('LEAKCHECK'))
+  const beforeRestart = Object.fromEntries((board.body.items ?? []).map((i) => [i.id, i.count]))
+
   section('4 日志里没有密钥')
   await sleep(500)
   check('接口 key、代理 key、告警 webhook 地址的值都不在日志文件里', !raw().includes(API_KEY) && !raw().includes(PROXY_KEY) && !raw().includes('LEAKCHECK'))
@@ -130,6 +145,11 @@ try {
   const changed = await wait((r) => r.source === 'file' && r.why === 'since-last-snapshot' && JSON.stringify(r).includes('MARK-' + today), '停机期间的改动记录', 20000)
   check('下次启动时发现配置文件被改过，记下改了哪几行', !!changed && JSON.stringify(changed).includes('MARK-' + today), JSON.stringify(changed ?? {}).slice(0, 220))
   check('重启后多一条启动记录，接着写同一个文件', find((r) => r.source === 'boot' && r.event === 'start').length === startsBefore + 1)
+  const after = await issues()
+  const same = Object.entries(beforeRestart).filter(([id, n]) => (after.body.items ?? []).find((i) => i.id === id)?.count >= n)
+  const doubled = Object.entries(beforeRestart).filter(([id, n]) => { const c = (after.body.items ?? []).find((i) => i.id === id)?.count; return c !== undefined && c >= n * 2 && id === guardIssue?.id })
+  check('重启后问题还在：从运维日志重建，次数不丢也不翻倍', after.status === 200 && same.length === Object.keys(beforeRestart).length && !doubled.length,
+    JSON.stringify({ before: beforeRestart, after: Object.fromEntries((after.body.items ?? []).map((i) => [i.id, i.count])) }).slice(0, 300))
   await env.stop()
   failed = await env.finish()
 } catch (error) { failed = await env.finish(error) }

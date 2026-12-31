@@ -7,10 +7,11 @@
 | `lib/index.js` | 插件主体：接 9 个来源（日志出口、插件状态、插件管理、插件离线包、配置保存、预设巡检、文件快照、请求与连接、启停记录），并对日志做告警 |
 | `lib/util.js` | 打码、按行比较、日期等纯函数；告警规则和计数（`DEFAULT_ALERT_RULES`、`createAlertTracker`） |
 | `lib/projection-guard.js` | 会话投影守卫（0.3.0 起，见下文）。**站在主流程上**，改它有专门的规矩 |
+| `lib/issues.js`、`lib/client.js` | 「平台问题」显示框（0.4.0 起，见下文）：把记录合并成问题的纯函数；工作台里的界面（手写、不经构建） |
 | `tests/` | `node --test plugins/ops-log/tests/`，改 `lib/` 后、装进容器前跑 |
 | `cordis.patch.yml` | 默认配置：目录 `/data/dsh/logs`、保留 60 天、预设巡检每 60 秒 |
 
-配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）、`projectionGuard`（会话投影守卫，默认开，`false` 关掉）。
+配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）、`projectionGuard`（会话投影守卫，默认开，`false` 关掉）、`issueRetainHours` / `issuesPanel`（平台问题，见下文）。
 
 ## 日志在哪、长什么样
 
@@ -36,6 +37,40 @@
 **上传失败时 `request` 记录里仍是 HTTP 200**（错误在返回内容里），查上传问题要看附件目录有没有新文件。
 
 谁在用这些日志：`deploy/restart-dsh`（重启前看最近有没有人提问）、`deploy/acceptance/regression` 的 D02（插件失败、预设不可用）和 L01（日志里没有密钥）。
+
+## 平台问题（0.4.0 起）
+
+工作台左侧栏多一行「平台问题」，有问题时图标右上角带红点；点开后主区域列出问题。目的是让「出事了」不用翻日志也看得见。登录了的账号都能看。
+
+**收什么**（都来自本插件已经在记的运维日志，不另外采集）：
+
+| 类别 | 来自 | 说明 |
+| --- | --- | --- |
+| 报错日志 | `log` / `error` | dsh 和所有插件 error 级别的日志。会话投影守卫的报告也在这里 |
+| 插件加载失败 | `status` / `failed` | 恢复启用之前一直算「正在发生」 |
+| 入口预设不可用 | `preset` / `broken` 等 | 恢复可用之前一直算「正在发生」 |
+| 告警 | `alert` / `raised`、`ongoing` | 被规则提级的日志（见下文「告警」），每条规则一条问题，带影响和处理办法 |
+
+warn 及以下级别的日志、请求记录**不收**：量太大（一天上千条很常见），会把真正的问题淹掉。某种 warn 确实说明出事了，就在 `alertRules` 里加一条规则把它提成告警。
+
+**怎么合并和消失**：
+
+- 同一种问题合并成一条：类别、来源相同，正文去掉会话号、数字这些会变的部分之后相同。只累加次数，更新最近时间和原文。
+- 最后一次出现之后过了 `issueRetainHours`（默认 48）小时自动消失；插件加载失败、预设不可用在恢复之前不消失。没有「已处理」按钮。记录本身仍在运维日志里。
+- 重启后还在：启动时从保留期内的运维日志重建，次数不丢也不重复算。上一次进程留下的「正在发生」不带过来，新进程会自己重新报。
+- 最多留 200 条，超了丢掉最久没出现的。
+
+**接口**：`GET /dsh-serve/issues`（要登录，没登录 401）返回 `{now, pod, retainHours, total, active, items}`，每条 `{id, kind, kindLabel, origin, title, hint, first, last, count, sample, active}`。界面每 60 秒取一次，也可以点「刷新」。
+
+| 配置 | 说明 |
+| --- | --- |
+| `issueRetainHours` | 问题不再出现后保留多久，默认 `48` |
+| `issuesPanel` | `false` 时不提供接口（界面里会显示加载失败），默认开 |
+
+- 只看得到**本实例**的问题；多实例时各看各的。
+- 原文里可能有路径、会话号；口令类内容在写日志时已经打码。
+- 界面用的是 dsh 的插槽 `sidebar.panellist` 和 `main`，和「平台页面」入口一样：升级 dsh 后要在浏览器里看一眼入口还在不在。只在无头 Chromium 里对着 dsh 0.4.0-rc.1 看过，没有在别的浏览器和真实部署上看过。
+- 它是工作台里的一个面板，没有自己的网址，所以不登记到「平台页面」。
 
 ## 会话投影守卫（0.3.0 起）
 
