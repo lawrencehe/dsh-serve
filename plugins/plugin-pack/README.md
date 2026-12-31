@@ -91,7 +91,7 @@
 | `dependencies` 和已装上的 `optionalDependencies`，以及它们的依赖 | 带走。平台相关的可选依赖（原生模块）只带装上的那个 |
 | 已经在插件自己目录里的依赖 | 本来就跟着走，不重复带 |
 | dsh 自己的包（`@deepseek-ai/…`） | 不带：由宿主提供，全进程只能有一份 |
-| `peerDependencies` | 不带，记在清单里；目标环境里没有就拒绝安装 |
+| `peerDependencies` | 不带，记在清单里；目标环境里没有就拒绝安装。标了可选的（`peerDependenciesMeta` 的 `optional`）不记，没有也能装（0.4.2 起） |
 | 依赖里出现的别的插件、配置层（`cordis.patch.yml`）里引用的别的包 | 不带；目标环境里没有就拒绝安装，并说出缺哪个 |
 | 该有而没装上的依赖 | 生成时就报错 |
 
