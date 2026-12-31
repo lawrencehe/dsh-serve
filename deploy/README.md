@@ -150,6 +150,7 @@ deploy/router/route.sh list                       # 每个实例的状态和人�
 | `plugin-release.sh` | 插件目录按版本管理：建新版本、切换、回退 |
 | `restart-dsh` | 研发在工作台终端里自己重启 dsh 的脚本，装在 NAS 的 `$DSH_HOME/bin/` |
 | `login-url.sh` | 打印 dsh 启动 token 登录链接（有登录代理时只作应急） |
+| `projcache-repair.mjs` | 找回「聊过、但从工作台会话列表里消失了」的会话，见下文「会话从工作台列表里消失了」 |
 | `nas-migrate.sh`、`nas-sync.mjs` | 从旧数据卷搬到 NAS（只在迁移已有部署时用） |
 | `compose/` | 不用 K8S 的单主机部署：compose 文件、离线包的打包脚本 `pack.sh` 和安装脚本 `install.sh`，见 [compose/README.md](compose/README.md) |
 | `web-auth/` | 账号密码登录代理：`proxy.mjs`、`k8s.yaml.tpl`、账号脚本 `users.sh`，见 [`web-auth/README.md`](web-auth/README.md) |
@@ -308,6 +309,34 @@ kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh -- sh -c \
 - 只重启 Pod 里的 dsh 容器，Pod 名称和 IP 不变，`RESTARTS` 加 1；不需要 K8S 权限。10 分钟内连续重启，K8S 会逐次延长等待。
 - 记录在 `$DSH_HOME/logs/restart.jsonl`，记不到账号。能登录工作台的人都能重启，账号不要开给终端用户或试用人员。
 - 「最近有没有人提问」靠运维日志插件 ops-log 的日志判断，没装它就查不到。
+
+## 会话从工作台列表里消失了
+
+**现象**：聊过的会话，dsh 重启以后在工作台左侧的会话列表里看不到了；经接入层的客户端列表和历史照常。
+
+**先分清是哪一种**：
+
+1. 会话还在不在：会话存 PostgreSQL 时查 `sessions` 表有没有这个会话号、`session_events` 里有没有它的事件。不在了是另一回事（被删了），这个脚本帮不上。
+2. 在的话看它的投影缓存 `$DSH_HOME/storages/session_projcache/sessions/<会话号>.json`：里面 `sessionListMetadata` 停在 `"seq":-1`、`"blank":true`，就是这里说的情况。
+3. 运维日志里应该有成批的 `session projection cache: … failed (cache stays stale)`（`ops-log` 0.2.0 起会在「平台问题」里报出来）。
+
+**原因**：dsh 把一个会话的全部投影状态打成一份存盘，写失败时缓存停在建会话那一刻；重启后工作台按缓存列会话，把它们当成空白会话藏起来。最常见的写失败原因是某个插件的投影状态里有值为 `undefined` 的字段。
+
+**处理顺序**：
+
+1. **先把写失败的原因修掉**，否则修完还会再坏：装上 `ops-log` 0.3.0 起的会话投影守卫，或修掉写坏投影的插件。修掉以后新会话不再出问题，**但旧会话不会自己回来**（dsh 的缓存不回头读会话日志重算）。
+2. 只统计：`<进容器> env MODE=dry node --input-type=module - < deploy/projcache-repair.mjs`。看 `repaired`（会修几个）、`blank`（真的没聊过，不动）、`noLog`（会话存储里已经没有，不动）。
+3. 真改：把 `MODE=dry` 换成 `MODE=apply`。可以先用 `ONLY=<会话号>` 只改一个看看。改之前的文件自动备份，输出最后一行写明备份在哪、怎么回退。
+4. **重启 dsh**（缓存启动时整份读进内存，不重启看不到）。
+5. 校验：`MODE=verify`，加 `WORKSPACE=users/<用户>` 列出某个用户的会话。再在浏览器里看一眼。
+
+`<进容器>`：K8S 上是 `kubectl -n <命名空间> exec -i sts/<dsh 名> -c dsh --`，单主机部署是 `docker exec -i <容器名>`。脚本从标准输入送进去，用容器自己的环境变量连会话库，不用拷文件、不用另配口令。
+
+**它做什么、不做什么**：只改缓存文件里「是否空白、最近提问时间、标题」三栏，按会话日志算；其余栏不动，会话下次被加载时 dsh 自己从各栏的位置接着折叠，之后整份重写。不碰会话存储。只认缓存格式第 7 版（dsh 0.4.0-rc.1），别的版本一个都不动。
+
+**别的办法为什么不用**：在工作台里点开会话没用（用户会话在工作台只读，不加载）；删掉缓存文件再重启能让会话出现，但没有标题，之后也补不回来。
+
+**验证程度**：题目 `tests/e2e/projcache-repair.mjs`（15 项，文件后端，进 CI）。连 PostgreSQL 的路径没有自动化题目，在一个 K8S 部署和一个单主机部署上各实际用过一次（共找回八百多个会话）。**升级 dsh 后先重跑这套题**，过了才能在新版本上用。
 
 ## 访问
 
