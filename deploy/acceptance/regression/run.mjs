@@ -130,6 +130,14 @@ const platform = [
     const bad = Object.values(state).filter(e => e.event === 'failed'); check(!bad.length, '插件失败：' + bad.map(e => (e.plugin ?? e.entry) + ' ' + String(e.error).slice(0, 100)).join('；'))
     const preset = ev.findLast(e => e.source === 'preset' && ['broken', 'recovered', 'snapshot'].includes(e.event)); check(preset?.event !== 'broken', '预设不可用：' + JSON.stringify(preset)?.slice(0, 200))
   }),
+  () => item('D03', '部署', '本次启动以来没有告警（读运维日志，ops-log 0.2.0 起）', async (check) => {
+    const pod = (await kubectl('get', 'pod', '-l', 'app=' + DEPLOY, '-o', 'jsonpath={.items[0].metadata.name}')).trim()
+    const ev = (await sh('cat ' + D + '/logs/ops-*.jsonl | grep -F ' + pod + ' | grep -E \'"source":"(boot|alert)"\'; true')).trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    const boot = ev.findLast(e => e.source === 'boot' && e.event === 'start'); check(boot, '本 Pod 没有启动记录')
+    const alerts = ev.filter(e => e.source === 'alert' && ['raised', 'ongoing'].includes(e.event) && (!boot || e.ts >= boot.ts))
+    const byRule = {}; for (const a of alerts) byRule[a.rule] = a
+    check(!alerts.length, '有告警：' + Object.values(byRule).map(a => a.rule + '（' + a.title + '，共 ' + a.total + ' 次，涉及 ' + a.subjects + ' 个）' + String(a.sample).slice(0, 160)).join('；'))
+  }),
   () => item('N01', 'NAS', '持久目录都挂在 NAS、属主正确、能写', async (check) => {
     // dsh 存附件前会把数据目录 chmod 700，所以至少上传过一次附件之后权限才是 700
     const out = await sh('for d in ' + [D, HOME_DIR, WORK_DIR, D + '/profiles/web', D + '/local-plugins'].join(' ') + '; do echo "$d $(stat -f -c %T $d) $(stat -c %u $d)"; done; stat -c %a ' + D + '; id -u; f=' + WORK_DIR + '/.regression-$$; echo ok > $f && cat $f; rm -f $f')

@@ -9,6 +9,7 @@
  *   F file     profile 文件快照：cordis.patch.yml / package.json / cordis.yml 改了哪几行（含 kubectl exec 直接改的）
  *   G request  每个 HTTP 请求和 WebSocket 连接：账号（登录代理的 X-DSH-Serve-User，校验信任头）、IP、方法、路径、状态、耗时
  *   H boot     启动 / 停止记录：dsh 版本、各插件安装来源和版本、文件哈希、启动时各插件状态
+ *   I alert    告警：日志里出现「已知会出事」的内容时记一条、写 stderr、可选地推到 webhook（规则见 lib/util.js 的 DEFAULT_ALERT_RULES）
  * 写 <dir>/ops-YYYYMMDD.jsonl（SGT 日期），每行一条 JSON；口令类内容打码，单条截断 10KB；超过 retentionDays 的文件每天清理。
  * 只读观察，不改 dsh 的任何行为；自身出错只写 stderr，不影响 dsh。
  */
@@ -17,7 +18,7 @@ import { appendFileSync, mkdirSync, readFileSync, readdirSync, watch } from 'nod
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { join } from 'node:path'
 import { hostname } from 'node:os'
-import { sgtDay, redact, clip, formatArgs, safeJson, lineDiff, cleanUrl } from './util.js'
+import { sgtDay, redact, clip, formatArgs, safeJson, lineDiff, cleanUrl, compileAlertRules, createAlertTracker, alertText } from './util.js'
 
 export const name = 'dsh-serve-ops-log'
 
@@ -76,10 +77,38 @@ export function apply(ctx, config = {}) {
     profileDir, dependencies: profileDeps(), installed: installedPackages(),
     files: Object.fromEntries([...fileState].map(([f, s]) => [f, s === undefined ? null : sha(s)])),
   })
+  // ---------- I 告警：没人会主动翻日志，所以「已知会出事」的日志要主动报出来 ----------
+  const compiled = compileAlertRules(config.alertRules)
+  for (const e of compiled.errors) { console.error('ops-log: alert rule', e); rec('alert', 'rule-error', { error: e }) }
+  const alertRepeatMs = Number(config.alertRepeatMs ?? 3600_000)
+  const tracker = createAlertTracker(compiled.rules, { repeatMs: alertRepeatMs })
+  // webhook 地址里通常带口令：只从环境变量读，不写进配置文件，也不进任何日志
+  const webhook = process.env[config.alertWebhookEnv || 'DSH_SERVE_ALERT_WEBHOOK_SECRET'] || ''
+  function raise(alerts) {
+    for (const a of alerts) {
+      const text = alertText(a, pod)
+      console.error('ops-log: ALERT ' + text.replaceAll('\n', ' | '))
+      rec('alert', a.event, { rule: a.rule, title: a.title, hint: a.hint, count: a.count, total: a.total, subjects: a.subjects, since: a.since, sample: a.sample })
+      if (!webhook) continue
+      fetch(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
+        body: JSON.stringify({ text, source: 'dsh-serve-ops-log', pod, ...a }) })
+        .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status) })
+        .catch((e) => { console.error('ops-log: alert webhook', e?.message); rec('alert', 'webhook-error', { rule: a.rule, error: String(e?.message ?? e) }) })
+    }
+  }
+  const watchLog = safe((m, message) => raise(tracker.feed({ logger: m.name, message, ts: m.ts ?? Date.now() })))
+  ctx.effect(() => {
+    const t = setInterval(safe(() => raise(tracker.tick())), Math.max(1000, Math.min(alertRepeatMs, 60000)))
+    t.unref?.()
+    return () => clearInterval(t)
+  }, 'ops-log: alert tick')
+
   const buffered = Array.isArray(ctx.logger?.buffer) ? [...ctx.logger.buffer] : []
   for (const m of buffered) {
     if ((m.level ?? 2) > 2) continue
-    rec('log', m.type, { logger: m.name, replayed: true, message: clip(redact(formatArgs(m.args))) }, m.ts ?? Date.now())
+    const message = clip(redact(formatArgs(m.args)))
+    rec('log', m.type, { logger: m.name, replayed: true, message }, m.ts ?? Date.now())
+    watchLog(m, message)
   }
   // 启动时各插件状态：只记顶层条目，失败的带原因
   setTimeout(safe(() => {
@@ -92,7 +121,11 @@ export function apply(ctx, config = {}) {
   // ---------- A 日志出口 ----------
   ctx.logger.exporter({
     levels: { default: 2 },
-    export: safe((m) => rec('log', m.type, { logger: m.name, message: clip(redact(formatArgs(m.args))) }, m.ts ?? Date.now())),
+    export: safe((m) => {
+      const message = clip(redact(formatArgs(m.args)))
+      rec('log', m.type, { logger: m.name, message }, m.ts ?? Date.now())
+      watchLog(m, message)
+    }),
   })
 
   // ---------- B 插件状态 ----------

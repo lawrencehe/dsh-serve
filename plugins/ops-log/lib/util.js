@@ -77,3 +77,91 @@ export function cleanUrl(u) {
     return url.pathname + (url.search ? decodeURIComponent(url.search).replace(/\s/g, '+') : '')
   } catch { return clip(redact(String(u)), 2048) }
 }
+
+// ---------- 告警 ----------
+/**
+ * 内置的告警规则。一条规则 = 日志里出现某种内容就算出事了：
+ *   id       规则名（唯一，配置里同名的覆盖内置的）
+ *   logger   日志来源名，省略则不限
+ *   pattern  对日志正文做的正则
+ *   title    一句话说明出了什么事；hint 是影响和处理办法
+ */
+export const DEFAULT_ALERT_RULES = [{
+  id: 'projection-cache-stale',
+  logger: 'session-projection-cache',
+  // 会话关闭瞬间的写入失败（flush on a closed handle）是偶发的，不算
+  pattern: 'cache stays stale\\): (?!SessionHandleClosedError)',
+  title: '会话投影缓存写入失败',
+  hint: '这些会话的标题和列表信息没有落盘，dsh 重启后会从工作台的会话列表里消失（聊天内容不受影响）。'
+    + '常见原因：某个插件注册的会话投影状态里有值为 undefined 的字段，dsh 会整份拒写。看日志原文定位是哪种报错，再查最近装了或更新了哪个注册投影的插件。',
+}]
+
+/** 把内置规则和配置里的规则合并、编译。写错的规则跳过并在 errors 里说明，不影响其余规则。 */
+export function compileAlertRules(extra = [], defaults = DEFAULT_ALERT_RULES) {
+  const byId = new Map(), errors = []
+  for (const r of [...defaults, ...(Array.isArray(extra) ? extra : [])]) {
+    if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id) { errors.push('规则缺 id：' + safeJson(r, 200)); continue }
+    if (r.disabled === true) { byId.delete(r.id); continue }
+    const merged = { ...byId.get(r.id)?.source, ...r }
+    if (typeof merged.pattern !== 'string' || !merged.pattern) { errors.push('规则 ' + r.id + ' 缺 pattern'); continue }
+    try {
+      byId.set(r.id, { id: r.id, logger: merged.logger, re: new RegExp(merged.pattern), title: String(merged.title ?? r.id), hint: merged.hint ? String(merged.hint) : undefined, source: merged })
+    } catch (e) { errors.push('规则 ' + r.id + ' 的 pattern 不是合法正则：' + e.message) }
+  }
+  return { rules: [...byId.values()], errors }
+}
+
+const SUBJECT = /"([^"\s]{8,80})"/   // 日志正文里第一个带引号的标识（一般是会话号），用来数「涉及几个」
+const MAX_SUBJECTS = 2000
+
+/**
+ * 告警状态机（纯函数式：时间由调用方给）。同一条规则：
+ *   第一次命中          立刻给出 raised
+ *   之后继续命中        只计数；距上次给出满 repeatMs 时给出一条 ongoing（带这段时间的次数）
+ *   tick(now)           没有新命中来触发时，由定时器把攒着的次数给出来
+ * 返回的告警：{ event, rule, title, hint, count（本次汇报的次数）, total（启动以来）, subjects（涉及几个不同的标识）, since, sample（一条原文） }
+ */
+export function createAlertTracker(rules, { repeatMs = 3600_000 } = {}) {
+  const state = new Map()
+  const emit = (rule, s, event, now) => {
+    const out = { event, rule: rule.id, title: rule.title, hint: rule.hint, count: s.pending, total: s.total, subjects: s.subjects.size, since: new Date(s.since).toISOString(), sample: s.sample }
+    s.pending = 0; s.lastEmit = now
+    return out
+  }
+  return {
+    feed({ logger, message, ts = Date.now() }) {
+      const out = []
+      if (typeof message !== 'string') return out
+      for (const rule of rules) {
+        if (rule.logger && rule.logger !== logger) continue
+        if (!rule.re.test(message)) continue
+        let s = state.get(rule.id)
+        const first = !s
+        if (!s) state.set(rule.id, s = { total: 0, pending: 0, since: ts, lastEmit: 0, subjects: new Set(), sample: '' })
+        s.total += 1; s.pending += 1; s.sample = clip(message, 600)
+        const subject = SUBJECT.exec(message)?.[1]
+        if (subject && s.subjects.size < MAX_SUBJECTS) s.subjects.add(subject)
+        if (first) out.push(emit(rule, s, 'raised', ts))
+        else if (ts - s.lastEmit >= repeatMs) out.push(emit(rule, s, 'ongoing', ts))
+      }
+      return out
+    },
+    tick(now = Date.now()) {
+      const out = []
+      for (const rule of rules) {
+        const s = state.get(rule.id)
+        if (s && s.pending > 0 && now - s.lastEmit >= repeatMs) out.push(emit(rule, s, 'ongoing', now))
+      }
+      return out
+    },
+    /** 启动以来各规则命中了多少次 */
+    totals() { return Object.fromEntries([...state].map(([id, s]) => [id, { total: s.total, subjects: s.subjects.size, since: new Date(s.since).toISOString() }])) },
+  }
+}
+
+/** 一条告警 → 发给人看的一段文字。 */
+export function alertText(a, pod) {
+  return '【dsh 告警' + (a.event === 'ongoing' ? '·仍在发生' : '') + '】' + a.title + '（' + a.rule + '）\n'
+    + '实例 ' + pod + '，' + (a.event === 'ongoing' ? '上次通知以来 ' : '') + a.count + ' 次，启动以来共 ' + a.total + ' 次，涉及 ' + a.subjects + ' 个会话或对象，最早 ' + a.since + '\n'
+    + (a.hint ? a.hint + '\n' : '') + '原文：' + a.sample
+}
