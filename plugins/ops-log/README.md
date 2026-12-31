@@ -4,12 +4,12 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `lib/index.js` | 插件主体：接 9 个来源（日志出口、插件状态、插件管理、插件离线包、配置保存、预设巡检、文件快照、请求与连接、启停记录） |
-| `lib/util.js` | 打码、按行比较、日期等纯函数 |
+| `lib/index.js` | 插件主体：接 9 个来源（日志出口、插件状态、插件管理、插件离线包、配置保存、预设巡检、文件快照、请求与连接、启停记录），并对日志做告警 |
+| `lib/util.js` | 打码、按行比较、日期等纯函数；告警规则和计数（`DEFAULT_ALERT_RULES`、`createAlertTracker`） |
 | `tests/` | `node --test plugins/ops-log/tests/`，改 `lib/` 后、装进容器前跑 |
 | `cordis.patch.yml` | 默认配置：目录 `/data/dsh/logs`、保留 60 天、预设巡检每 60 秒 |
 
-配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）。
+配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）。
 
 ## 日志在哪、长什么样
 
@@ -27,6 +27,7 @@
 | `config` | `commit` | 网页上保存的配置：`plugin`、`entry`、`config` |
 | `preset` | `snapshot` / `broken` / `recovered` / `added` / `removed` / `poll-error` | 预设可用性变化，不可用时 `broken` 是 dsh 给的原因原文 |
 | `file` | `changed` / `created` / `deleted` | `file`、`why`（`watch` 运行中发现，`since-last-snapshot` 启动时发现）、`removed` / `added`（改动的行，已打码） |
+| `alert` | `raised` / `ongoing` / `webhook-error` / `rule-error` | 告警（0.2.0 起，见下文「告警」）：`rule`、`title`、`hint`（影响和处理办法）、`count`（这一条汇报的次数）、`total`（启动以来）、`subjects`（涉及几个会话或对象）、`since`、`sample`（一条日志原文） |
 | `request` | `http` / `ws-open` / `ws-close` | `user`（登录代理的账号，校验过信任头）、`auth`（`proxy` / `bearer` / `cookie` / `none`）、`ip`、`method`、`path`、`status`、`ms` |
 
 **谁做的**：网页上的每个操作都是一个 `POST /api/<服务>/<方法>` 请求，带着 `user`。查某次改动是谁做的，就找同一时间附近、路径对得上的 `request` 记录。`kubectl exec` 进容器的操作不经过登录代理，只能查到 `file` / `plugin` / `boot` 记录，查不到人。
@@ -34,6 +35,38 @@
 **上传失败时 `request` 记录里仍是 HTTP 200**（错误在返回内容里），查上传问题要看附件目录有没有新文件。
 
 谁在用这些日志：`deploy/restart-dsh`（重启前看最近有没有人提问）、`deploy/acceptance/regression` 的 D02（插件失败、预设不可用）和 L01（日志里没有密钥）。
+
+## 告警（0.2.0 起）
+
+运维日志记下了所有告警级别的日志，但没人会主动去翻。有些日志一出现就说明**已经在出事、而且表面上看不出来**，插件把这类日志主动报出来。
+
+**内置规则**（`lib/util.js` 的 `DEFAULT_ALERT_RULES`）：
+
+| 规则 | 命中什么日志 | 说明什么 |
+| --- | --- | --- |
+| `projection-cache-stale` | 来源 `session-projection-cache`、正文含 `cache stays stale`（会话关闭瞬间偶发的 `flush on a closed handle` 不算） | dsh 给每个会话存一份投影缓存（标题、是否空白、各插件注册的状态），整份一起校验、一起写。写失败时回答照常、页面上也看不出来，但 **dsh 重启后这些会话会从工作台的会话列表里消失**（聊天内容还在会话存储里）。最常见的原因是某个插件注册的会话投影状态里有值为 `undefined` 的字段：一个插件写错，同一入口下所有会话都受影响 |
+
+**报到哪里**（同一条告警三处都有）：
+
+1. 运维日志里一条 `source: "alert"` 的记录；
+2. 进程的标准错误里一行 `ops-log: ALERT …`（`kubectl logs`、`docker logs` 能看到，接了容器日志采集的可以直接按 `ops-log: ALERT` 配告警）；
+3. 配了 webhook 时 POST 一条 JSON：`text`（一段能直接读的文字）、`rule`、`event`、`title`、`hint`、`count`、`total`、`subjects`、`since`、`sample`、`pod`、`source: "dsh-serve-ops-log"`。5 秒超时，发不出去记一条 `alert` / `webhook-error`，不重试。
+
+**不刷屏**：同一条规则第一次命中立刻报（`raised`）；之后只计数，每过 `alertRepeatMs`（默认 1 小时）还在发生就再报一条带次数的（`ongoing`）；不再发生就不再报。计数只在内存里，重启后重新从 `raised` 开始。
+
+| 配置 | 说明 |
+| --- | --- |
+| `alertRules` | 追加或改写规则，每条 `{id, logger?, pattern, title, hint?}`：`pattern` 是对日志正文的正则，`logger` 省略则不限来源。和内置规则同 `id` 的按字段覆盖；`{id, disabled: true}` 关掉一条。写错的规则跳过并记一条 `alert` / `rule-error`，不影响其余规则 |
+| `alertRepeatMs` | 持续发生时多久再报一次，默认 `3600000` |
+| `alertWebhookEnv` | 存 webhook 地址的环境变量名，默认 `DSH_SERVE_ALERT_WEBHOOK_SECRET`。没设这个变量就不推。**地址只从环境变量读**（地址里通常带口令），不写进配置文件，也不进日志 |
+
+- webhook 发的是通用 JSON，**没有按任何一家聊天工具的机器人格式适配**；对方要求特定格式的，中间加一层转换。和真实的接收方对接**未验证**，题目里用的是本机的假接收端。
+- dsh 起 shell 子进程时会不会把 `DSH_SERVE_ALERT_WEBHOOK_SECRET` 滤掉**未验证**；能用 dsh 终端的人可能读得到它，和其他口令类环境变量同样对待。
+- 装到项目上之后，验收里加一条「本次启动以来没有告警」（参考实现 `deploy/acceptance/regression` 的 D03），这样换装了写坏投影的插件，当场就会发现。
+
+```bash
+$K sh -c 'L=$DSH_HOME/logs; grep -h "\"source\":\"alert\"" $L/ops-*.jsonl | tail'       # 有没有告警
+```
 
 ## 常用查询
 

@@ -1,0 +1,3 @@
+- insert:
+    - id: e2e-bad-projection
+      name: '@dsh-serve/e2e-bad-projection'

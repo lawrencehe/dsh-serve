@@ -1,17 +1,27 @@
 #!/usr/bin/env node
 /**
- * ops-log 的目标域题目：出事之后查得到——启动时装了什么、谁发了什么请求、配置文件被改过什么，而且日志里没有密钥。
+ * ops-log 的目标域题目：出事之后查得到——启动时装了什么、谁发了什么请求、配置文件被改过什么，而且日志里没有密钥；
+ * 已知会出事的日志（会话投影缓存写不进去）主动报出来。
  *   DSH_BIN=<目标版本的 dsh> node tests/e2e/ops-log.mjs [--keep]
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import http from 'node:http'
 import { createEnv, sleep, until } from './harness.mjs'
 
 const API_KEY = 'LEAKCHECK-api-' + 'a1b2c3d4e5f6a7b8c9d0', PROXY_KEY = 'LEAKCHECK-proxy-' + '0123456789abcdef0123456789abcdef'
+// 收告警的假 webhook：地址里带一段口令，后面查它没有进日志
+const hooks = []
+const hookServer = http.createServer((req, res) => {
+  let body = ''; req.on('data', (d) => { body += d }); req.on('end', () => { try { hooks.push({ url: req.url, body: JSON.parse(body) }) } catch { hooks.push({ url: req.url, bad: body }) } res.end('ok') })
+})
+await new Promise((r) => hookServer.listen(0, '127.0.0.1', r))
+const HOOK_URL = 'http://127.0.0.1:' + hookServer.address().port + '/hook/LEAKCHECK-hook-' + '9f8e7d6c5b4a'
 const env = await createEnv({
-  name: 'ops-log', plugins: ['client-api', 'proxy-auth', 'ops-log'], env: { DSH_SERVE_CLIENT_API_KEY: API_KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY },
+  name: 'ops-log', plugins: ['client-api', 'proxy-auth', 'ops-log', '../tests/e2e/fixtures/bad-projection'],
+  env: { DSH_SERVE_CLIENT_API_KEY: API_KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY, DSH_SERVE_ALERT_WEBHOOK_SECRET: HOOK_URL },
   patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + e.workspace + "', agentPreset: minimal}\n"
-    + "- id: dsh-serve-ops-log\n  config: {dir: '" + join(e.work, 'logs') + "', retentionDays: 60, presetIntervalMs: 1000, packageScopes: ['@dsh-serve']}\n",
+    + "- id: dsh-serve-ops-log\n  config: {dir: '" + join(e.work, 'logs') + "', retentionDays: 60, presetIntervalMs: 1000, packageScopes: ['@dsh-serve'], alertRepeatMs: 3000}\n",
 })
 const { check, section } = env
 const dir = join(env.work, 'logs')
@@ -54,9 +64,33 @@ try {
   const cfg = await wait((r) => r.source === 'config' || (r.source === 'file' && r.why === 'watch'), '配置保存记录', 15000)
   check('网页上保存配置：有记录', m.status === 200 && !!cfg, m.status + ' ' + JSON.stringify(cfg ?? {}).slice(0, 200))
 
+  section('3b 告警：会话投影缓存写不进去时主动报出来')
+  const chat = async (query, user, id = '') => {
+    const r = await fetch(env.base + '/v1/chat-messages', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ query, user, conversation_id: id, inputs: {}, response_mode: 'blocking' }) })
+    return { status: r.status, body: await r.json().catch(() => ({})) }
+  }
+  const alerts = () => find((r) => r.source === 'alert')
+  const good = await chat('第1问：正常提问', 'alice')
+  await sleep(1500)
+  check('投影状态合规的会话：照常回答，没有告警', good.status === 200 && !alerts().length && !hooks.length, good.status + ' ' + JSON.stringify(alerts()[0] ?? {}).slice(0, 160))
+  const bad = await chat('第1问：坏投影', 'bob')
+  const raised = await wait((r) => r.source === 'alert' && r.event === 'raised', '告警记录', 15000)
+  check('插件把投影状态写坏的会话：回答不受影响，但日志里有一条告警，说清是哪条规则、影响和原文',
+    bad.status === 200 && String(bad.body.answer).includes('看到1个提问') && raised?.rule === 'projection-cache-stale' && /会话列表里消失/.test(raised?.hint ?? '') && /cache stays stale/.test(raised?.sample ?? '') && raised.sample.includes(bad.body.conversation_id),
+    bad.status + ' ' + JSON.stringify(raised ?? {}).slice(0, 300))
+  check('同一条告警写到了进程的标准错误（容器日志里能看到）', /ops-log: ALERT .*会话投影缓存写入失败/.test(env.logs), env.logs.split('\n').find((l) => l.includes('ALERT'))?.slice(0, 160) ?? '')
+  await until(() => hooks.length, 10000, 'webhook 收到告警').catch(() => {})
+  check('配了 webhook 时推一条：带一段能直接读的文字、规则名和实例', hooks[0]?.body?.rule === 'projection-cache-stale' && /会话投影缓存写入失败/.test(hooks[0]?.body?.text ?? '') && !!hooks[0]?.body?.pod, JSON.stringify(hooks[0] ?? {}).slice(0, 240))
+  const before = alerts().filter((r) => r.event === 'raised').length
+  await chat('第2问：坏投影', 'bob', bad.body.conversation_id)
+  await chat('第1问：坏投影', 'carol')
+  const ongoing = await wait((r) => r.source === 'alert' && r.event === 'ongoing', '持续告警', 15000)
+  check('继续发生时不逐条刷屏：只报一次，过了间隔再报一条带次数和涉及会话数的', alerts().filter((r) => r.event === 'raised').length === before && before === 1 && ongoing?.count >= 1 && ongoing.total > ongoing.count && ongoing.subjects >= 2,
+    JSON.stringify({ raised: before, ongoing }).slice(0, 260))
+
   section('4 日志里没有密钥')
   await sleep(500)
-  check('接口 key 和代理 key 的值都不在日志文件里', !raw().includes(API_KEY) && !raw().includes(PROXY_KEY) && !raw().includes('LEAKCHECK'))
+  check('接口 key、代理 key、告警 webhook 地址的值都不在日志文件里', !raw().includes(API_KEY) && !raw().includes(PROXY_KEY) && !raw().includes('LEAKCHECK'))
 
   section('5 保留期清理（插件在启动 60 秒后做第一次清理）')
   check('超过保留期的旧文件被清掉，并留下清理记录', await until(() => !existsSync(join(dir, 'ops-20200101.jsonl')) && find((r) => r.source === 'boot' && r.event === 'pruned').length, 90000, '清理').then(() => true, () => false), readdirSync(dir).join(' '))
@@ -72,4 +106,5 @@ try {
   await env.stop()
   failed = await env.finish()
 } catch (error) { failed = await env.finish(error) }
+hookServer.closeAllConnections(); hookServer.close()
 process.exit(failed ? 1 : 0)

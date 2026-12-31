@@ -1,0 +1,29 @@
+{
+  "name": "@dsh-serve/e2e-bad-projection",
+  "version": "0.0.0",
+  "description": "题目用的假业务插件：注册一个会话投影，用户提问里带「坏投影」时把状态写成不合规的（带值为 undefined 的字段）",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.4.0-rc.1 <0.5.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "zod": "4.6.6"
+  }
+}
