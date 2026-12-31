@@ -64,6 +64,15 @@ try {
   const c1 = await ask('uc', '第1问：看上下文')
   check('只把配置里列的字段给模型', /上下文字段\[[^\]]*scene[^\]]*\]/.test(c1.answer) && c1.answer.includes('user_id') && !c1.answer.includes('secret_field'), c1.answer)
 
+  // 用户在组件上的操作：每一轮都要完整到模型，历史里仍是用户的原话
+  const sentToModel = (mark) => JSON.stringify(env.model.state.log.findLast((x) => JSON.stringify(x.body).includes(mark))?.body.messages ?? [])
+  const act = [{ target: { componentId: 'card-7', stepId: 's1' }, action: 'submit', payload: { answerText: '100方' }, source: 'user' }]
+  const c2 = await ask('uc', '第2问：提交组件', c1.id, { interaction: act })
+  check('续聊带的组件操作完整交给模型', c2.status === 200 && sentToModel('第2问：提交组件').includes(JSON.stringify('interaction: ' + JSON.stringify(act)).slice(1, -1)), sentToModel('第2问：提交组件').slice(-400))
+  const c3 = await ask('uc', '第3问：普通提问', c1.id, { interaction: null })
+  check('interaction 为 null 时不加', c3.status === 200 && !sentToModel('第3问：普通提问').includes('interaction: null'))
+  check('历史消息里仍是用户的原话', ((await get('/v1/messages?user=uc&limit=20&conversation_id=' + c1.id)).body.data ?? [])[1]?.query === '第2问：提交组件')
+
   section('4 按用户隔离')
   const mine = (await get('/v1/conversations?user=ua&limit=20')).body.data ?? [], others = (await get('/v1/conversations?user=ub&limit=20')).body.data ?? []
   check('自己的列表里有，别人的列表里没有', mine.some((c) => c.id === cid) && !others.some((c) => c.id === cid))

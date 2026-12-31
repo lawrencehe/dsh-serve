@@ -47,6 +47,11 @@ export const FIELDS: readonly ConfigField[] = [
     help: '客户端请求的 inputs 里，哪些字段拼进会话第一条消息给模型看。没列出的字段模型看不到。只影响之后新建的会话。',
     pattern: /^[A-Za-z_][\w.-]{0,63}$/, format: '字母或下划线开头，只能有字母、数字、点、横线、下划线', max: 50,
   },
+  {
+    key: 'turnKeys', kind: 'list', title: '每轮都传给模型的字段',
+    help: '客户端每次提问都可能不同的字段，如组件操作数据 interaction。放在 inputs 里或请求体顶层都行，对已有会话的下一次提问也生效。客户端新加了字段、又没列在这里时，模型看不到。',
+    pattern: /^[A-Za-z_][\w.-]{0,63}$/, format: '字母或下划线开头，只能有字母、数字、点、横线、下划线', max: 50,
+  },
 ]
 
 export interface PresetRow { id: string; name?: string; broken?: string }

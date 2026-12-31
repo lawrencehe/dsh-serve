@@ -39,6 +39,7 @@ export interface Config {
     appName: string;
     componentEventAliases: Volatile<string[]>;
     contextKeys: Volatile<string[]>;
+    turnKeys: Volatile<string[]>;
     pingIntervalMs: number;
     maxBodyBytes: number;
     legacyComponentChannels: string[];
@@ -55,11 +56,14 @@ export interface Config {
     };
 }
 /** 写在配置文件里的样子：全部可以省略 */
-export type ConfigInput = Partial<Omit<Config, 'agentPreset' | 'componentEventAliases' | 'contextKeys'>> & {
+export type ConfigInput = Partial<Omit<Config, 'agentPreset' | 'componentEventAliases' | 'contextKeys' | 'turnKeys'>> & {
     agentPreset?: string;
     componentEventAliases?: string[];
     contextKeys?: string[];
+    turnKeys?: string[];
 };
 export declare const DEFAULT_CONTEXT_KEYS: string[];
+/** interaction：用户在组件（选项、表单、上传）上的操作数据 */
+export declare const DEFAULT_TURN_KEYS: string[];
 export declare const Config: z<ConfigInput, Config>;
 export declare function apply(ctx: Context, config: Config): void;
