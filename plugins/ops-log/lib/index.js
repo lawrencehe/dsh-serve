@@ -11,6 +11,7 @@
  *   H boot     启动 / 停止记录：dsh 版本、各插件安装来源和版本、文件哈希、启动时各插件状态
  *   I alert    告警：日志里出现「已知会出事」的内容时记一条、写 stderr、可选地推到 webhook（规则见 lib/util.js 的 DEFAULT_ALERT_RULES）
  * 写 <dir>/ops-YYYYMMDD.jsonl（SGT 日期），每行一条 JSON；口令类内容打码，单条截断 10KB；超过 retentionDays 的文件每天清理。
+ *   K issues   平台问题：error 日志、插件加载失败、预设不可用、告警合并成问题，接口 /dsh-serve/issues，界面在 lib/client.js
  *   J guard    会话投影守卫：插件把投影状态写坏时当场纠正并点名（lib/projection-guard.js）
  * 除了 J，只读观察，不改 dsh 的任何行为；自身出错只写 stderr，不影响 dsh。J 站在主流程上，规矩见 README「会话投影守卫」。
  */
@@ -21,8 +22,10 @@ import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { sgtDay, redact, clip, formatArgs, safeJson, lineDiff, cleanUrl, compileAlertRules, createAlertTracker, alertText } from './util.js'
 import { installGuard } from './projection-guard.js'
+import { createIssueBoard } from './issues.js'
 
 export const name = 'dsh-serve-ops-log'
+export const ISSUES_PATH = '/dsh-serve/issues'
 
 const STATE = { 0: 'inactive', 1: 'loading', 2: 'active', 3: 'failed', 4: 'disposed' }
 const WATCHED = ['cordis.patch.yml', 'package.json', 'cordis.yml', 'pnpm-lock.yaml']
@@ -39,9 +42,15 @@ export function apply(ctx, config = {}) {
   let disposed = false
 
   // ---------- 写盘：串行追加，出错只写 stderr ----------
+  // ---------- K 平台问题：error 日志、插件加载失败、预设不可用、告警，合并成一条条问题给工作台的显示框（lib/issues.js、lib/client.js） ----------
+  const bootTs = Date.now()
+  const issueRetainMs = Number(config.issueRetainHours ?? 48) * 3600_000
+  const board = createIssueBoard({ retainMs: issueRetainMs })
   let tail = mkdir(dir, { recursive: true }).catch(e => console.error('ops-log: mkdir', e.message))
   function rec(source, event, fields = {}, ts = Date.now()) {
-    const line = JSON.stringify({ ts: new Date(ts).toISOString(), source, event, pod, ...fields })
+    const record = { ts: new Date(ts).toISOString(), source, event, pod, ...fields }
+    try { board.add(record, ts < bootTs) } catch (e) { console.error('ops-log: issue board', e?.message) }
+    const line = JSON.stringify(record)
     const file = join(dir, 'ops-' + sgtDay(ts) + '.jsonl')
     tail = tail.then(() => appendFile(file, line + '\n', { mode: 0o640 })).catch(e => console.error('ops-log: write', e.message))
     return tail
@@ -299,6 +308,38 @@ export function apply(ctx, config = {}) {
       return () => srv.off('upgrade', onUpgrade)
     }, 'ops-log: upgrade hook')
   })
+
+  // ---------- K 平台问题：重启后从运维日志重建，再提供清单接口 ----------
+  // 只取本次启动之前、保留期之内的记录；启动之后的由 rec 实时送进来，两边不重复
+  const WANTED = ['"source":"log","event":"error"', '"source":"status"', '"source":"preset"', '"source":"alert"']
+  const rebuilt = (async () => {
+    const days = new Set()
+    for (let t = bootTs - issueRetainMs; t <= bootTs + 86400_000; t += 86400_000) days.add(sgtDay(Math.min(t, bootTs)))
+    for (const day of [...days].sort()) {
+      let text
+      try { text = await readFile(join(dir, 'ops-' + day + '.jsonl'), 'utf8') } catch { continue }
+      for (const line of text.split('\n')) {
+        if (!WANTED.some((w) => line.includes(w))) continue
+        let r
+        try { r = JSON.parse(line) } catch { continue }
+        const ts = Date.parse(r.ts)
+        if (ts < bootTs && ts >= bootTs - issueRetainMs) board.add(r, true)
+      }
+    }
+  })().catch((e) => console.error('ops-log: issue rebuild', e?.message))
+  if (config.issuesPanel !== false) {
+    ctx.inject(['webServer'], (wctx) => {
+      // auth 不写：默认 required，登录了才看得到
+      wctx.effect(() => wctx.webServer.register({ kind: 'exact', path: ISSUES_PATH, async handler(req, res) {
+        const ok = req.method === 'GET' || req.method === 'HEAD'
+        if (ok) await rebuilt
+        const items = ok ? board.list() : []
+        const body = Buffer.from(JSON.stringify(ok ? { now: new Date().toISOString(), pod, retainHours: issueRetainMs / 3600_000, total: items.length, active: items.filter((i) => i.active).length, items } : { error: 'method not allowed' }))
+        res.writeHead(ok ? 200 : 405, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' })
+        res.end(body)
+      } }), 'ops-log: issues route')
+    })
+  }
 
   // ---------- 保留期清理 ----------
   const prune = safe(async () => {
