@@ -17,11 +17,12 @@ const hookServer = http.createServer((req, res) => {
 })
 await new Promise((r) => hookServer.listen(0, '127.0.0.1', r))
 const HOOK_URL = 'http://127.0.0.1:' + hookServer.address().port + '/hook/LEAKCHECK-hook-' + '9f8e7d6c5b4a'
+let guardOff = false   // 第 3c 节把守卫关掉，让写坏的投影真的写失败，测告警
 const env = await createEnv({
   name: 'ops-log', plugins: ['client-api', 'proxy-auth', 'ops-log', '../tests/e2e/fixtures/bad-projection'],
   env: { DSH_SERVE_CLIENT_API_KEY: API_KEY, DSH_SERVE_PROXY_KEY: PROXY_KEY, DSH_SERVE_ALERT_WEBHOOK_SECRET: HOOK_URL },
   patch: (e) => "- id: dsh-serve-client-api\n  config: {dataDir: '" + join(e.dshHome, 'client-api') + "', cwd: '" + e.workspace + "', agentPreset: minimal}\n"
-    + "- id: dsh-serve-ops-log\n  config: {dir: '" + join(e.work, 'logs') + "', retentionDays: 60, presetIntervalMs: 1000, packageScopes: ['@dsh-serve'], alertRepeatMs: 3000}\n",
+    + "- id: dsh-serve-ops-log\n  config: {dir: '" + join(e.work, 'logs') + "', retentionDays: 60, presetIntervalMs: 1000, packageScopes: ['@dsh-serve'], alertRepeatMs: 3000" + (guardOff ? ', projectionGuard: false' : '') + "}\n",
 })
 const { check, section } = env
 const dir = join(env.work, 'logs')
@@ -64,12 +65,37 @@ try {
   const cfg = await wait((r) => r.source === 'config' || (r.source === 'file' && r.why === 'watch'), '配置保存记录', 15000)
   check('网页上保存配置：有记录', m.status === 200 && !!cfg, m.status + ' ' + JSON.stringify(cfg ?? {}).slice(0, 200))
 
-  section('3b 告警：会话投影缓存写不进去时主动报出来')
+  section('3b 会话投影守卫：插件把投影状态写坏时当场纠正并点名')
   const chat = async (query, user, id = '') => {
     const r = await fetch(env.base + '/v1/chat-messages', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ query, user, conversation_id: id, inputs: {}, response_mode: 'blocking' }) })
     return { status: r.status, body: await r.json().catch(() => ({})) }
   }
   const alerts = () => find((r) => r.source === 'alert')
+  const guardLogs = () => find((r) => r.source === 'log' && r.event === 'error' && String(r.message).includes('e2e.badProjection'))
+  const cacheOf = (id) => { try { return readFileSync(join(env.dshHome, 'storages/session_projcache/sessions', id + '.json'), 'utf8') } catch { return '' } }
+  const proxied2 = { 'x-dsh-serve-proxy-auth': PROXY_KEY, 'x-dsh-serve-user': 'alice' }
+  const listed = async (id) => { const r = await env.rpc('session/list', proxied2, { _request: {} }); return { status: r.status, hit: r.text.includes(id), row: r.text.slice(Math.max(0, r.text.indexOf(id) - 40), r.text.indexOf(id) + 260) } }
+  const good0 = await chat('第1问：正常提问', 'dave')
+  await sleep(1500)
+  check('投影状态合规的会话：照常回答，守卫不出声', good0.status === 200 && !guardLogs().length && !alerts().length, good0.status + ' ' + JSON.stringify(guardLogs()[0] ?? {}).slice(0, 160))
+  const fixed = await chat('第1问：坏投影', 'erin')
+  const named = await wait((r) => r.source === 'log' && r.event === 'error' && String(r.message).includes('e2e.badProjection'), '守卫的报告', 15000)
+  check('写坏投影的会话：回答不受影响，日志里一条 error 点名是哪个投影的哪个字段', fixed.status === 200 && String(fixed.body.answer).includes('看到1个提问') && /"e2e\.badProjection".*"note"/.test(named?.message ?? '') && /会话从工作台列表里消失/.test(named?.message ?? ''), fixed.status + ' ' + JSON.stringify(named ?? {}).slice(0, 260))
+  await until(() => /"blank":false/.test(cacheOf(fixed.body.conversation_id)), 10000, '投影缓存落盘').catch(() => {})
+  const cached = cacheOf(fixed.body.conversation_id)
+  check('它的投影缓存照常写进去了：标成非空白，那个投影的状态里没有坏字段；dsh 没有报写失败', /"sessionListMetadata":\{[^}]*"val":\{"blank":false/.test(cached) && /"e2e\.badProjection":\{[^}]*"val":\{"asked":1\}/.test(cached) && !raw().includes('cache stays stale') && !alerts().length,
+    (cached.match(/"e2e\.badProjection":\{[^}]*\}[^}]*\}/)?.[0] ?? '没有缓存文件') + ' 写失败 ' + (raw().match(/cache stays stale/g)?.length ?? 0))
+  await chat('第2问：坏投影', 'erin', fixed.body.conversation_id)
+  await chat('第1问：坏投影', 'frank')
+  await sleep(1000)
+  check('同一个投影的同一个字段只报一次，不逐条刷屏', guardLogs().length === 1, '报了 ' + guardLogs().length + ' 次')
+
+  section('3c 告警：守卫关掉（或包不到）时，投影缓存写不进去要主动报出来')
+  guardOff = true; env.writePatch()
+  await env.stop(); await env.start({}, { ready })
+  await until(async () => (await env.rpc('session/list', proxied2, { _request: {} })).text.includes('"ok":true'), 20000, '工作台会话列表就绪').catch(() => {})
+  const kept = await listed(fixed.body.conversation_id)
+  check('重启以后，3b 里被纠正的那个会话还在工作台的会话列表里', kept.status === 200 && kept.hit && !/"blank":true/.test(kept.row), kept.status + ' ' + kept.row.slice(0, 200))
   const good = await chat('第1问：正常提问', 'alice')
   await sleep(1500)
   check('投影状态合规的会话：照常回答，没有告警', good.status === 200 && !alerts().length && !hooks.length, good.status + ' ' + JSON.stringify(alerts()[0] ?? {}).slice(0, 160))
@@ -96,13 +122,14 @@ try {
   check('超过保留期的旧文件被清掉，并留下清理记录', await until(() => !existsSync(join(dir, 'ops-20200101.jsonl')) && find((r) => r.source === 'boot' && r.event === 'pruned').length, 90000, '清理').then(() => true, () => false), readdirSync(dir).join(' '))
 
   section('6 停止，以及没在跑的时候被改过')
+  const startsBefore = find((r) => r.source === 'boot' && r.event === 'start').length
   await env.stop()
   check('正常停止有停止记录', !!find((r) => r.source === 'boot' && r.event === 'stop').length)
   appendFileSync(env.patchFile, '\n# 停机期间有人改了这一行 ' + 'MARK-' + today + '\n')
   await env.start({}, { ready })
-  const changed = await wait((r) => r.source === 'file' && r.why === 'since-last-snapshot', '停机期间的改动记录', 20000)
+  const changed = await wait((r) => r.source === 'file' && r.why === 'since-last-snapshot' && JSON.stringify(r).includes('MARK-' + today), '停机期间的改动记录', 20000)
   check('下次启动时发现配置文件被改过，记下改了哪几行', !!changed && JSON.stringify(changed).includes('MARK-' + today), JSON.stringify(changed ?? {}).slice(0, 220))
-  check('重启后是第二条启动记录，接着写同一个文件', find((r) => r.source === 'boot' && r.event === 'start').length === 2)
+  check('重启后多一条启动记录，接着写同一个文件', find((r) => r.source === 'boot' && r.event === 'start').length === startsBefore + 1)
   await env.stop()
   failed = await env.finish()
 } catch (error) { failed = await env.finish(error) }

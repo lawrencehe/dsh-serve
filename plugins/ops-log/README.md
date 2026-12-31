@@ -1,15 +1,16 @@
 # dsh 运维日志插件 ops-log
 
-把 dsh 容器的**运维日志**写到数据目录（NAS 上，重建 Pod 不丢）。运维日志回答「服务出了什么事、谁在什么时候做了什么」，区别于会话日志（聊了什么）。插件只读观察，不改 dsh 的行为；它自己出错只写 stderr（`kubectl logs` 能看到 `ops-log:` 开头的行），不影响 dsh。
+把 dsh 容器的**运维日志**写到数据目录（NAS 上，重建 Pod 不丢）。运维日志回答「服务出了什么事、谁在什么时候做了什么」，区别于会话日志（聊了什么）。除了会话投影守卫（见下文），插件只读观察，不改 dsh 的行为；它自己出错只写 stderr（`kubectl logs` 能看到 `ops-log:` 开头的行），不影响 dsh。
 
 | 文件 | 说明 |
 | --- | --- |
 | `lib/index.js` | 插件主体：接 9 个来源（日志出口、插件状态、插件管理、插件离线包、配置保存、预设巡检、文件快照、请求与连接、启停记录），并对日志做告警 |
 | `lib/util.js` | 打码、按行比较、日期等纯函数；告警规则和计数（`DEFAULT_ALERT_RULES`、`createAlertTracker`） |
+| `lib/projection-guard.js` | 会话投影守卫（0.3.0 起，见下文）。**站在主流程上**，改它有专门的规矩 |
 | `tests/` | `node --test plugins/ops-log/tests/`，改 `lib/` 后、装进容器前跑 |
 | `cordis.patch.yml` | 默认配置：目录 `/data/dsh/logs`、保留 60 天、预设巡检每 60 秒 |
 
-配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）。
+配置项：`dir`（日志目录，数据目录不是 `/data/dsh` 时要改）、`retentionDays`、`presetIntervalMs`、`profileDir`（默认 `$DSH_HOME/profiles/web`）、`proxyKeyEnv`（默认 `DSH_SERVE_PROXY_KEY`，用来校验登录代理的信任头）、`packageScopes`（哪些 npm scope 算自己的插件，默认 `@dsh-serve`）、`alertRules` / `alertRepeatMs` / `alertWebhookEnv`（告警，见下文「告警」）、`projectionGuard`（会话投影守卫，默认开，`false` 关掉）。
 
 ## 日志在哪、长什么样
 
@@ -35,6 +36,32 @@
 **上传失败时 `request` 记录里仍是 HTTP 200**（错误在返回内容里），查上传问题要看附件目录有没有新文件。
 
 谁在用这些日志：`deploy/restart-dsh`（重启前看最近有没有人提问）、`deploy/acceptance/regression` 的 D02（插件失败、预设不可用）和 L01（日志里没有密钥）。
+
+## 会话投影守卫（0.3.0 起）
+
+**除了 `lib/projection-guard.js`，本插件只读观察、不改 dsh 的行为。这个文件是例外。**
+
+dsh 把一个会话的全部投影状态（标题、是否空白、各插件注册的状态）打成一份存盘，存之前整体校验是不是纯 JSON。任何一个插件的状态里有值为 `undefined` 的字段，整份拒写：这个会话的标题和列表信息落不了盘，**dsh 重启后它从工作台的会话列表里消失**。同一入口下所有会话都受影响，而回答照常、表面上看不出来。
+
+守卫把这件事挡在源头：
+
+- **做什么**：包住 dsh 登记会话状态的入口（`sessionData.register`），给之后登记的每个要存盘的状态的 `init` / `apply` 套一层，产出的状态里值为 `undefined` 的键当场去掉（含嵌套对象）。JSON 往返本来也会丢掉这些键，含义不变。状态合规时原样返回，不产生新对象。
+- **报告**：发现一处就打一条 error 级别的日志，点名是哪个投影的哪个字段，例如 `会话投影 "x.y" 的状态里有值为 undefined 的字段 "view.followups"，已替它去掉`。同一个投影的同一个字段每次启动只报一次。看到这条日志，让注册那个投影的插件改成 `null` 或不写这个键。
+- **包不到的**：守卫装上之前已经登记的状态。dsh 自带的投影比插件先登记，它们是合规的；业务插件一般随入口预设加载，在守卫之后。真有包不到的，下文「告警」的 `projection-cache-stale` 仍会报。
+- **管不了的**：别的不合规（`Map`、`Date`、类实例、`NaN`、循环引用）不处理，原样放过，同样由告警兜底。
+- **关掉**：配置 `projectionGuard: false`，重启生效。
+
+### 这段代码站在主流程上
+
+装上以后，每个会话的每条事件、每个投影的折叠结果都经过它。它和插件其余部分不一样：其余部分出错只是少记几行，**它出错影响的是所有会话的状态**。所以：
+
+- 单独一个文件，保持很小；自己出错时报一次、原样交出原函数的结果；原函数抛的错原样抛出。
+- 确认过干净的对象记下来，下次直接跳过：状态是不可变更新的，一条事件只新走变了的那部分。
+- **要改先补题目，改完下面两套必须全过**，并在提交说明里写明动了这个文件：
+  - `node --test plugins/ops-log/tests/projection-guard.test.mjs`
+  - `tests/e2e/ops-log.mjs` 第 3b、3c 节：真实 dsh 上写坏投影的会话回答照常、缓存写进去、重启后还在工作台列表里；守卫关掉时告警照常。
+- **装到线上之后**：先真的提问一次，看运维日志里有没有 `会话投影守卫` 开头的 error，再跑项目自己的回归。回退：配置里关掉，或换回上一个版本。
+- 包的是上游服务实例上的方法，不是公开的扩展点：**升级 dsh 后要重跑上面两套**。上游把入口改了名时守卫装不上，会打一条 error（`会话投影守卫没装上`），其余功能不受影响。
 
 ## 告警（0.2.0 起）
 

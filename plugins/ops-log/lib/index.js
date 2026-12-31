@@ -11,7 +11,8 @@
  *   H boot     启动 / 停止记录：dsh 版本、各插件安装来源和版本、文件哈希、启动时各插件状态
  *   I alert    告警：日志里出现「已知会出事」的内容时记一条、写 stderr、可选地推到 webhook（规则见 lib/util.js 的 DEFAULT_ALERT_RULES）
  * 写 <dir>/ops-YYYYMMDD.jsonl（SGT 日期），每行一条 JSON；口令类内容打码，单条截断 10KB；超过 retentionDays 的文件每天清理。
- * 只读观察，不改 dsh 的任何行为；自身出错只写 stderr，不影响 dsh。
+ *   J guard    会话投影守卫：插件把投影状态写坏时当场纠正并点名（lib/projection-guard.js）
+ * 除了 J，只读观察，不改 dsh 的任何行为；自身出错只写 stderr，不影响 dsh。J 站在主流程上，规矩见 README「会话投影守卫」。
  */
 import { appendFile, mkdir, readdir, unlink, readFile, writeFile } from 'node:fs/promises'
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, watch } from 'node:fs'
@@ -19,6 +20,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { sgtDay, redact, clip, formatArgs, safeJson, lineDiff, cleanUrl, compileAlertRules, createAlertTracker, alertText } from './util.js'
+import { installGuard } from './projection-guard.js'
 
 export const name = 'dsh-serve-ops-log'
 
@@ -77,6 +79,25 @@ export function apply(ctx, config = {}) {
     profileDir, dependencies: profileDeps(), installed: installedPackages(),
     files: Object.fromEntries([...fileState].map(([f, s]) => [f, s === undefined ? null : sha(s)])),
   })
+  // ---------- J 会话投影守卫：插件把投影状态写坏时当场纠正并点名（lib/projection-guard.js，站在主流程上） ----------
+  if (config.projectionGuard !== false) {
+    ctx.inject(['sessionData'], (gctx) => {
+      const reported = new Map()   // 投影 + 字段 → 次数；同一处只报一次
+      const report = (key, path, error) => {
+        const id = String(key) + (path === null ? ' !' : ' ' + path)
+        const n = (reported.get(id) ?? 0) + 1
+        reported.set(id, n)
+        if (n > 1) return
+        if (path === null) gctx.logger.error('ops-log: 会话投影守卫处理 ' + JSON.stringify(key) + ' 时自己出错，这一次原样放过：' + String(error?.stack ?? error))
+        else gctx.logger.error('ops-log: 会话投影 ' + JSON.stringify(key) + ' 的状态里有值为 undefined 的字段 ' + JSON.stringify(path) + '，已替它去掉。'
+          + '不去掉的话 dsh 会拒写这个会话的整份投影缓存，重启后会话从工作台列表里消失。请让注册这个投影的插件改成 null 或不写这个键。')
+      }
+      gctx.effect(() => {
+        try { return installGuard(gctx.sessionData, safe(report)) } catch (e) { gctx.logger.error('ops-log: 会话投影守卫没装上：' + String(e?.message ?? e)); return () => {} }
+      }, 'ops-log: projection guard')
+    })
+  }
+
   // ---------- I 告警：没人会主动翻日志，所以「已知会出事」的日志要主动报出来 ----------
   const compiled = compileAlertRules(config.alertRules)
   for (const e of compiled.errors) { console.error('ops-log: alert rule', e); rec('alert', 'rule-error', { error: e }) }
