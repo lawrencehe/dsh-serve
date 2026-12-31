@@ -1,0 +1,3 @@
+- insert:
+    - id: e2e-log-user
+      name: '@dsh-serve/e2e-log-user'

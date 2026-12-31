@@ -11,11 +11,11 @@ export function fingerprint(text) {
     .slice(0, 300)
 }
 
-export const KINDS = { error: '报错日志', plugin: '插件加载失败', preset: '入口预设不可用', alert: '告警' }
+export const KINDS = { error: '报错日志', app: '业务报错', plugin: '插件加载失败', preset: '入口预设不可用', alert: '告警' }
 
 /**
- * 运维日志的一条记录 → 问题（不算问题的返回 undefined）。收四种：
- *   error 级别的日志；插件加载失败；入口预设不可用；告警（规则提级的日志）。
+ * 运维日志或业务日志的一条记录 → 问题（不算问题的返回 undefined）。收四种：
+ *   error 级别的日志（业务日志的 error 按「插件 + 模块 + 事件」合并）；插件加载失败；入口预设不可用；告警（规则提级的日志）。
  * 另外两种记录用来把「还在出事」的状态收掉：插件恢复启用、预设恢复可用，返回 { resolve: 键 }。
  */
 export function issueOf(r) {
@@ -25,6 +25,11 @@ export function issueOf(r) {
   if (r.source === 'log' && r.event === 'error') {
     const message = String(r.message ?? '')
     return { kind: 'error', origin: String(r.logger ?? ''), title: clip(message.split('\n')[0], 300), sample: clip(message, 1500), ts, count: 1 }
+  }
+  if (r.source === undefined && r.plugin && r.level === 'error') {
+    const origin = r.plugin + (r.module ? '/' + r.module : ''), what = r.msg || r.err?.message
+    return { kind: 'app', origin, title: clip(r.event + (what ? '：' + String(what).split('\n')[0] : ''), 300), ts, count: 1, fixedKey: 'app:' + origin + ':' + r.event,
+      sample: clip([r.sid && '会话 ' + r.sid, r.reqId && '请求 ' + r.reqId, r.err?.stack ?? r.err?.message, r.data && JSON.stringify(r.data)].filter(Boolean).join('\n'), 1500) }
   }
   if (r.source === 'status' && r.event === 'failed') {
     const who = String(r.entry ?? r.plugin ?? '')

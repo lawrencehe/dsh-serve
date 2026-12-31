@@ -14,9 +14,12 @@ const KV = new RegExp('((?:[A-Za-z0-9_-]*(?:' + KEYS + ')[A-Za-z0-9_-]*|[A-Za-z0
 const BEARER = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/gi
 const URLCRED = /(\/\/[^\/\s:@]+:)[^@\s\/]+@/g
 
+// 上面三条正则要命中，文本里必有其中一个词：先粗筛，绝大多数文本不用跑它们
+const MAYBE = /token|secret|passw|key|authorization|cookie|credential|bearer|basic|\/\//i
+
 /** 把字符串里像口令的值打码。 */
 export function redact(s) {
-  if (typeof s !== 'string') return s
+  if (typeof s !== 'string' || !MAYBE.test(s)) return s
   return s.replace(BEARER, '$1 ***').replace(KV, '$1***').replace(URLCRED, '$1***@')
 }
 

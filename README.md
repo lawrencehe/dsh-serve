@@ -13,7 +13,7 @@
 | `plugins/attachment-oss` | 附件存对象存储，本地只做缓存 |
 | `plugins/component-debug` | 联调工具：在 dsh 网页端显示组件事件 |
 | `plugins/proxy-auth` | 让 dsh 信任前置的账号密码登录代理 |
-| `plugins/ops-log` | 运维日志落盘 |
+| `plugins/ops-log` | 运维日志落盘；给业务插件提供写日志的接口（业务日志） |
 | `plugins/metrics` | 监控流水：每次模型调用、工具调用、每轮回答、进程采样，附查询接口和页面 |
 | `plugins/plugin-pack` | 插件离线包：把一个环境里装好的插件打成包，在不能联网的环境上传、安装、退回，附页面 |
 | `plugins/portal` | 工作台左侧栏的「平台页面」入口：列出各插件和独立服务的子页面 |
